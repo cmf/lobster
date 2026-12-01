@@ -732,6 +732,7 @@ Value VM::SeriousError(string err) {
 }
 
 Value VM::NormalExit(string err) {
+    if (hot_reload_hook) hot_reload_quit = true;
     errmsg = err;
     UnwindOnError();
 }

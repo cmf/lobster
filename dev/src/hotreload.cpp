@@ -2,9 +2,14 @@
 
 #if VM_JIT_MODE && !defined(_WIN32)
 
+#include <cerrno>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
+#ifdef __APPLE__
+    #include <libproc.h>
+#endif
 
 #include "lobster/hotreload.h"
 #include "lobster/tonative.h"
@@ -44,6 +49,77 @@ static bool TakeReloadSignal() {
     return sigwait(&signal, &received) == 0;
 }
 
+struct ReloadRequests {
+    static constexpr auto waiting_env = "LOBSTER_HOT_RELOAD_WAITING";
+    static constexpr auto requested_env = "LOBSTER_HOT_RELOAD_REQUESTED";
+    static constexpr auto line_env = "LOBSTER_HOT_RELOAD_LINE";
+    static constexpr string_view reload = ":reload", restart = ":restart";
+
+    char *const *argv;
+    bool waiting = getenv(waiting_env) != nullptr;
+    bool requested = getenv(requested_env) != nullptr;
+    string line = getenv(line_env) ? getenv(line_env) : "";
+    int input = STDIN_FILENO;
+    const bool terminal_input = isatty(STDIN_FILENO);
+
+    [[noreturn]] void Restart(bool wait) const {
+        if (!(wait ? setenv(waiting_env, "1", 1) : unsetenv(waiting_env)) &&
+            !(requested ? setenv(requested_env, "1", 1) : unsetenv(requested_env)) &&
+            !(!line.empty() ? setenv(line_env, line.c_str(), 1) : unsetenv(line_env))) {
+            const char *path = argv[0];
+            #ifdef __APPLE__
+                char executable[PROC_PIDPATHINFO_MAXSIZE];
+                if (proc_pidpath(getpid(), executable, sizeof(executable)) > 0) path = executable;
+            #elif defined(__linux__)
+                path = "/proc/self/exe";
+            #endif
+            fflush(stdout);
+            fflush(stderr);
+            execv(path, argv);
+        }
+        HotReloadMessage(cat("hot reload: cannot restart: ", string_view(strerror(errno))));
+        _exit(1);  // Do not return to the old VM or throw through JIT frames.
+    }
+
+    void Collect(int timeout, bool collect_signal) {
+        if (collect_signal && TakeReloadSignal()) requested = true;
+        for (;;) {
+            pollfd fd { input, POLLIN, 0 };
+            if (poll(&fd, 1, requested ? 0 : timeout) <= 0) return;
+            if (terminal_input && tcgetpgrp(input) != getpgrp()) {
+                // Leave the terminal to the foreground job, without spinning in Wait.
+                if (!requested && timeout) poll(nullptr, 0, timeout);
+                return;
+            }
+            timeout = 0;
+            // Do not read past :restart. Later commands must stay in the OS input queue.
+            char c;
+            auto n = read(input, &c, 1);
+            if (n != 1) {
+                // Ctrl-D on an empty terminal line does not close the input.
+                if (n == 0 ? !terminal_input : (errno != EINTR && errno != EAGAIN)) input = -1;
+                return;
+            }
+            if (c == '\n') {
+                if (line == reload) requested = true;
+                auto replace = line == restart;
+                line.clear();
+                if (replace) Restart(waiting);
+            } else if (line != "#") {
+                line += c;
+                // Ignore non-command lines until the next newline. Keep carry-over bounded.
+                if (!reload.starts_with(line) && !restart.starts_with(line)) line = "#";
+            }
+        }
+    }
+
+    void Wait() {
+        // SIGUSR1 stays blocked, so it does not interrupt poll.
+        do { Collect(50, true); } while (!requested);
+        requested = false;
+    }
+};
+
 static void Refuse(const string &cause) {
     HotReloadMessage(cat("hot reload refused: ", cause, "; restart the program to apply changes"));
 }
@@ -56,6 +132,20 @@ struct ReloadProgram {
     const object_dec_t *object_decs = nullptr;
     LString **constant_strings = nullptr;
     fun_base_t entry = nullptr;
+
+    string CompileCode(NativeRegistry &nfr, string_view filename, CompileOptions options,
+                       string &code, string *dump = nullptr) {
+        options.hot_reload_info = &info;
+        #ifdef USE_EXCEPTION_HANDLING
+        try {
+        #endif
+            return Compile(nfr, filename, {}, options, code, dump);
+        #ifdef USE_EXCEPTION_HANDLING
+        } catch (const string &s) {
+            return s;
+        }
+        #endif
+    }
 
     string Link(NativeRegistry &nfr, const string &code) {
         const char *names[] = { "compiled_entry_point", "vtables", "object_decs",
@@ -172,6 +262,7 @@ struct HotReloadSession {
     string_view filename;
     const CompileOptions &options;
     const size_t global_capacity;
+    ReloadRequests &requests;
     vector<ReloadProgram> programs;
     optional<ReloadProgram> candidate;
 
@@ -239,27 +330,19 @@ struct HotReloadSession {
     }
 
     bool Poll(VM &vm) {
+        requests.Collect(0, !vm.hot_reload_pending);
         if (vm.hot_reload_pending) return true;
-        if (!TakeReloadSignal()) return false;
+        if (!std::exchange(requests.requested, false)) return false;
         if (vm.workers_started) {
             Refuse("worker threads have started");
             return false;
         }
         ReloadProgram next;
         auto compile_options = options;
-        compile_options.hot_reload_info = &next.info;
         // The requested program can fail to compile; never rewrite an editor's index here.
         compile_options.index_file.clear();
-        string code, error;
-        #ifdef USE_EXCEPTION_HANDLING
-        try {
-        #endif
-            error = Compile(vm.vma.nfr, filename, {}, compile_options, code);
-        #ifdef USE_EXCEPTION_HANDLING
-        } catch (const string &s) {
-            error = s;
-        }
-        #endif
+        string code;
+        auto error = next.CompileCode(vm.vma.nfr, filename, compile_options, code);
         if (error.empty()) error = next.Link(vm.vma.nfr, code);
         if (!error.empty()) {
             HotReloadMessage(cat("hot reload compile error: ", error));
@@ -308,14 +391,45 @@ struct HotReloadSession {
     }
 };
 
-pair<string, iint> RunHotReload(NativeRegistry &nfr, string_view fn,
-                                const string &c_codegen, vector<string> &&program_args,
+pair<string, iint> RunHotReload(NativeRegistry &nfr, string fn, const string &mainfile,
+                                bool parsedump, char *const argv[], vector<string> &&program_args,
                                 const CompileOptions &copts, const RunOptions &ropts,
                                 string &error) {
+    ReloadRequests requests { argv };
+    // The environment is a hand-off, not part of the program's environment.
+    unsetenv(ReloadRequests::waiting_env);
+    unsetenv(ReloadRequests::requested_env);
+    unsetenv(ReloadRequests::line_env);
     ReloadProgram program;
-    program.info = std::move(*copts.hot_reload_info);
-    error = program.Link(nfr, c_codegen);
-    if (!error.empty() || ropts.compile_only) return {};
+    for (;;) {
+        if (requests.waiting) {
+            HotReloadMessage("hot reload: waiting for a reload request");
+            requests.Wait();
+        }
+        LOG_INFO("compiling...");
+        auto start = SecondsSinceStart();
+        string code, dump;
+        auto filename = fn;
+        error = program.CompileCode(nfr, filename, copts, code, parsedump ? &dump : nullptr);
+        if (error.empty() && !mainfile.empty() && FileExists(mainfile, true)) {
+            filename = StripDirPart(mainfile);
+            code.clear();
+            error = program.CompileCode(nfr, filename, copts, code, parsedump ? &dump : nullptr);
+        }
+        if (error.empty()) {
+            LOG_INFO("time to compile (seconds): ", SecondsSinceStart() - start);
+            if (parsedump) WriteFile("parsedump.txt", false, dump, false);
+            error = program.Link(nfr, code);
+        }
+        if (ropts.compile_only) return {};
+        if (error.empty()) {
+            fn = std::move(filename);
+            requests.waiting = false;
+            break;
+        }
+        HotReloadMessage(cat("hot reload compile error: ", error));
+        requests.waiting = true;
+    }
     auto args = VMArgs {
         nfr, string(fn), program.meta, std::move(program_args), program.vtables,
         program.object_decs, program.constant_strings, program.entry, ropts.dump_leaks,
@@ -323,7 +437,7 @@ pair<string, iint> RunHotReload(NativeRegistry &nfr, string_view fn,
     };
     // The VM goes away before its modules do, because objects may hold old JIT strings.
     HotReloadSession session { fn, copts, args.meta->specidents.size() + args.spare_globals,
-                               {}, {} };
+                               requests, {}, {} };
     session.programs.push_back(std::move(program));
     VMAllocator vma(std::move(args));
     auto &vm = *vma.vm;
@@ -340,8 +454,14 @@ pair<string, iint> RunHotReload(NativeRegistry &nfr, string_view fn,
         }
     #ifdef USE_EXCEPTION_HANDLING
     } catch (const string &s) {
-        error = s;
-        return {};
+        if (vm.hot_reload_quit) {
+            error = s;
+            return {};
+        }
+        HotReloadMessage(s);
+        // The old VM accepted this request but did not apply the reload.
+        if (vm.hot_reload_pending) requests.requested = true;
+        requests.Restart(true);
     }
     #endif
     // EndEval checked the current module's constants. Check those still in old modules too.

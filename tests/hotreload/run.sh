@@ -2,13 +2,14 @@
 set -eu
 
 bin=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
-cases=$(cd "$(dirname "$0")/cases" && pwd)
+testdir=$(cd "$(dirname "$0")" && pwd)
+cases=$testdir/cases
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/lobster-hotreload.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
 launch() {
-    "$@" >"$output" 2>"$output.err" &
+    "$@" <"${input:-/dev/null}" >"$output" 2>"$output.err" &
     pid=$!
     echo "$pid" >"$output.pid"
     (
@@ -84,14 +85,19 @@ builtin_test() {
         clean "$tmp/builtin" "$tmp/builtin.err" "$tmp/builtin-hot" "$tmp/builtin-hot.err" ||
         return 1
 
-    status=0
     run_case reference_count "$tmp/count" plain && grep -Fxq 'extra references: 0' "$tmp/count" ||
         return 1
-    run_case reference_count "$tmp/count-hot" hot || status=$?
-    [ "$status" -eq 1 ] && session_pid "$tmp/count-hot" &&
-        grep -Fq 'cannot preserve reference_count() with top-level borrows' "$tmp/count-hot.err" &&
-        ! grep -Fq 'extra references:' "$tmp/count-hot" &&
-        clean "$tmp/count" "$tmp/count.err" "$tmp/count-hot" "$tmp/count-hot.err" || return 1
+    (
+        dir=$(mktemp -d "$tmp/case.XXXXXX") && cd "$dir" &&
+            cp "$cases/reference_count.lobster" . || exit 1
+        output="$tmp/count-hot"
+        launch "$bin" --hot-reload reference_count.lobster
+        trap 'kill -TERM "$pid" 2>/dev/null || :; finish 2>/dev/null || :' EXIT
+        wait_line "$output.err" 'hot reload: waiting for a reload request' &&
+            session_pid "$output" &&
+            grep -Fq 'cannot preserve reference_count() with top-level borrows' "$output.err" &&
+            [ ! -s "$output" ] && clean "$tmp/count" "$tmp/count.err" "$output" "$output.err"
+    ) || return 1
 
     rejected=0
     for mode in hot-rcstats rcstats-hot; do
@@ -294,10 +300,105 @@ def version(): return "new {object.value()} {extra()}"' || exit 1 ;;
     esac
 )
 
+restart_test() (
+    n=$1
+    dir="$tmp/reload-$n"
+    mkdir "$dir" && cd "$dir" || exit 1
+    output="$dir/out"
+    waiting='hot reload: waiting for a reload request'
+    case "$n" in
+        40) cp "$cases/40.lobster" main.lobster &&
+            printf '%s\n' ':reload' ':restart' > commands || exit 1
+            input=commands ;;
+        41|45) cp "$cases/41.lobster" main.lobster || exit 1 ;;
+        42|44) printf '%s\n' 'var broken =' > main.lobster || exit 1 ;;
+        43) cp "$cases/43.lobster" main.lobster || exit 1 ;;
+        46|47) cp "$cases/46.lobster" main.lobster || exit 1 ;;
+    esac
+    case "$n" in
+        43|44|47) mkfifo commands || exit 1; input=commands ;;
+    esac
+    launch "$bin" --hot-reload main.lobster -- original-argument
+    trap 'kill -KILL "$pid" 2>/dev/null || :; finish || :' EXIT
+    case "$n" in
+        43|44|47) exec 3>commands ;;
+    esac
+    case "$n" in
+        41|45)
+            wait_line "$output" 'ready 42' || exit 1
+            if [ "$n" -eq 41 ]; then
+                wait_line "$output.err" "$waiting" &&
+                    printf '%s\n' init 'ready 42' | cmp - "$output" || exit 1
+            fi
+            change '    state += 1' '    print "fixed {state}"' &&
+                change '    assert false' '    pass()' && kill -USR1 "$pid" || exit 1 ;;
+        42|44)
+            wait_line "$output.err" "$waiting" || exit 1
+            if [ "$n" -eq 44 ]; then
+                printf '%s\n' ':reload' >&3 || exit 1
+                while [ "$(grep -Fxc "$waiting" "$output.err" || :)" -lt 2 ]; do
+                    kill -0 "$pid" 2>/dev/null || exit 1
+                    sleep 0.02
+                done
+            fi
+            [ ! -s "$output" ] && printf '%s\n' 'print "fixed"' > main.next &&
+                mv main.next main.lobster && kill -USR1 "$pid" || exit 1 ;;
+        43)
+            wait_line "$output" 'ready 0' && change 'return 0' 'return 1' &&
+                printf '%s\n' ':reload' >&3 && wait_line "$output" 'ready 1' &&
+                change 'return 1' 'return 2' && kill -USR1 "$pid" &&
+                printf '%s\n' ':reload' >&3 || exit 1 ;;
+        46|47)
+            wait_line "$output" ready && change 'return true' 'return false' || exit 1
+            if [ "$n" -eq 46 ]; then kill -USR1 "$pid" || exit 1
+            else printf '%s\n' ':reload' >&3 || exit 1; fi ;;
+    esac
+    finish || exit 1
+    trap - EXIT
+    session_pid "$output" && clean "$output" "$output.err" || exit 1
+    case "$n" in
+        40) printf '%s\n' 'first original-argument' 'second original-argument' | cmp - "$output" &&
+            [ "$(grep -Fc 'hot reload: pid ' "$output.err")" -eq 2 ] &&
+            [ "$(grep -Fxc "hot reload: pid $pid" "$output.err")" -eq 2 ] &&
+            [ "$(grep -Fxc 'hot reload: reloaded' "$output.err")" -eq 1 ] &&
+            ! grep -Fq "$waiting" "$output.err" ;;
+        41|45) printf '%s\n' init 'ready 42' init 'ready 42' 'fixed 42' | cmp - "$output" &&
+            [ "$(grep -Fxc "hot reload: pid $pid" "$output.err")" -eq 2 ] &&
+            [ "$(grep -Fc 'assertion failed: false' "$output.err")" -eq 1 ] &&
+            [ "$(grep -Fxc "$waiting" "$output.err")" -eq 1 ] ;;
+        42|44) expected=1; [ "$n" -ne 44 ] || expected=2
+            printf '%s\n' fixed | cmp - "$output" &&
+                [ "$(grep -Fc 'hot reload compile error:' "$output.err")" -eq "$expected" ] &&
+                [ "$(grep -Fxc "$waiting" "$output.err")" -eq "$expected" ] ;;
+        43) printf '%s\n' 'ready 0' 'ready 1' new | cmp - "$output" &&
+            [ "$(grep -Fxc 'hot reload: reloaded' "$output.err")" -eq 2 ] ;;
+        46|47) printf '%s\n' ready fixed | cmp - "$output" &&
+            [ "$(grep -Fxc "hot reload: pid $pid" "$output.err")" -eq 2 ] &&
+            [ "$(grep -Fc 'assertion failed: false' "$output.err")" -eq 1 ] &&
+            [ "$(grep -Fxc "$waiting" "$output.err")" -eq 1 ] &&
+            ! grep -Fq 'hot reload: reloaded' "$output.err" ;;
+    esac
+)
+
+terminal_test() (
+    dir="$tmp/reload-$1"
+    mkdir "$dir" && cd "$dir" || exit 1
+    python3 -I "$testdir/terminal.py" "$bin" "$1" && clean out out.err
+)
+
+terminal_tests=
+if command -v python3 >/dev/null 2>&1; then
+    terminal_tests='tty-runtime tty-compile tty-restart tty-key tty-signal tty-foreground'
+else
+    echo 'SKIP: terminal tests (python3 not available)'
+fi
+
 passed=0 failed=0
-for test in state builtin $(seq 1 39); do
+for test in state builtin $(seq 1 47) $terminal_tests; do
     case "$test" in
         state|builtin) set -- "${test}_test" ;;
+        4[0-7]) set -- restart_test "$test" ;;
+        tty-*) set -- terminal_test "$test" ;;
         *) set -- reload_test "$test" ;;
     esac
     if "$@"; then

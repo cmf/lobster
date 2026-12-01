@@ -1252,6 +1252,7 @@ public:
     struct HotReloadSession *hot_reload_session = nullptr;
     bool hot_reload_pending = false;
     bool hot_reload_left = false;
+    bool hot_reload_quit = false;
     // The ordinal of the next top-level statement to run.
     int hot_reload_resume = 0;
 

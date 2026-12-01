@@ -56,10 +56,10 @@ struct HotReloadInfo {
 extern string BeginHotReload();
 extern void HotReloadMessage(const string &message);
 
-extern pair<string, iint> RunHotReload(NativeRegistry &nfr, string_view fn,
-                                      const string &c_codegen, vector<string> &&program_args,
-                                      const CompileOptions &copts, const RunOptions &ropts,
-                                      string &error);
+extern pair<string, iint> RunHotReload(NativeRegistry &nfr, string fn, const string &mainfile,
+                                      bool parsedump, char *const argv[],
+                                      vector<string> &&program_args, const CompileOptions &copts,
+                                      const RunOptions &ropts, string &error);
 
 }  // namespace lobster
 

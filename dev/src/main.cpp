@@ -269,12 +269,10 @@ int main(int argc, char* argv[]) {
         }
 
         #if VM_JIT_MODE && !defined(_WIN32)
-            HotReloadInfo reload_info;
             if (opts.hot_reload) {
                 hot_reload_active = true;
                 auto error = BeginHotReload();
                 if (!error.empty()) return fail(error);
-                opts.hot_reload_info = &reload_info;
             }
         #endif
 
@@ -305,6 +303,18 @@ int main(int argc, char* argv[]) {
 
         for (auto &import : imports) AddDataDir(import);
         if (!fn.empty()) fn = StripDirPart(fn);
+
+        #if VM_JIT_MODE && !defined(_WIN32)
+            if (opts.hot_reload && !c_out && !ropts.object_name && query.kind.empty()) {
+                string error;
+                auto ret = RunHotReload(nfr, fn, mainfile, parsedump, argv,
+                                        std::move(program_args), opts, ropts, error);
+                if (!error.empty()) return fail(error);
+                return (int)ret.second;
+            }
+            HotReloadInfo reload_info;
+            if (opts.hot_reload) opts.hot_reload_info = &reload_info;
+        #endif
 
         string c_codegen;
         if (fn.empty()) {
@@ -358,13 +368,7 @@ int main(int argc, char* argv[]) {
         }
         if (opts.jit_mode) {
             string error;
-            auto ret =
-                #if VM_JIT_MODE && !defined(_WIN32)
-                    opts.hot_reload && !ropts.object_name
-                    ? RunHotReload(nfr, fn, c_codegen, std::move(program_args), opts, ropts, error)
-                    :
-                #endif
-                    RunJIT(nfr, fn, c_codegen, std::move(program_args), opts, ropts, error);
+            auto ret = RunJIT(nfr, fn, c_codegen, std::move(program_args), opts, ropts, error);
             if (!error.empty())
                 THROW_OR_ABORT(error);
             if (opts.rcstats) LOG_PROGRAM(RcStatsReport(80));

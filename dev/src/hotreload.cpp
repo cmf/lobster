@@ -185,55 +185,144 @@ struct ReloadProgram {
     }
 };
 
-template<typename T, typename F>
-static bool SameItems(const VMSpan<T> &a, const VMSpan<T> &b, F equal) {
-    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), equal);
+static const TypeInfo &ReloadType(const ReloadProgram &program, type_elem_t offset) {
+    return *(const TypeInfo *)(program.meta->type_table.data() + offset);
 }
 
-static bool SameTypeTable(const ReloadProgram &a, const ReloadProgram &b) {
-    auto &old = a.meta->type_table;
-    auto &next = b.meta->type_table;
-    auto &mask = a.info.code_positions;
-    if (old.size() != next.size() || old.size() != mask.size() || mask != b.info.code_positions)
-        return false;
-    for (size_t i = 0; i < old.size(); i++) {
-        if (!mask[i] && old[i] != next[i]) return false;
+static string RepresentationKey(const ReloadProgram &program, const TypeInfo &type) {
+    string key;
+    auto t = &type;
+    for (;;) {
+        // A struct is named by its identity. Its inline layout is checked separately.
+        append(key, t->is_nil ? "?" : "!", (int)(RTIsStruct(t->t) ? RTT_STRUCT_S : t->t), ";");
+        if (t->t != RTT_VECTOR) break;
+        t = &ReloadType(program, t->subt);
     }
-    return true;
+    if (t->t == RTT_FUNCTION) return {};
+    // A typeid has an integer slot, but its vector type must not match an int vector.
+    if (t->IsTypeId()) key += "typeid";
+    if (RTIsUDT(t->t)) {
+        auto &identity = program.info.classes[t->structidx].layout.identity;
+        if (identity.empty()) return {};
+        key += identity;
+    }
+    if (t->t == RTT_INT && t->enumidx >= 0) key += program.info.enums[t->enumidx].identity;
+    return key;
 }
 
-static string ChangedTypes(const ReloadProgram &a, const ReloadProgram &b) {
-    auto &old = a.info;
-    auto &next = b.info;
-    for (size_t i = 0; i < max(old.classes.size(), next.classes.size()); i++) {
-        if (i == old.classes.size()) return cat("type changed: ", next.classes[i].name);
-        if (i == next.classes.size() || old.classes[i].name != next.classes[i].name ||
-            old.classes[i].layout != next.classes[i].layout)
-            return cat("type changed: ", old.classes[i].name);
+// Index the new types by identity, and check each needed layout only once per pass.
+struct StateTypes {
+    using Class = HotReloadInfo::Class;
+    using Enum = HotReloadInfo::Enumeration;
+    const ReloadProgram &old, &next;
+    map<string_view, const Class *> next_classes;
+    map<string_view, const Enum *> next_enums;
+    map<string, type_elem_t> representations;
+    set<int> checked_classes, checked_enums;
+    set<string_view> checked_families;
+    map<type_elem_t, type_elem_t> offsets;
+
+    StateTypes(const ReloadProgram &old, const ReloadProgram &next) : old(old), next(next) {
+        // CheckCode already rejects duplicate class and enum identities.
+        for (auto &c : next.info.classes) {
+            if (!c.layout.identity.empty()) next_classes.emplace(c.layout.identity, &c);
+        }
+        for (auto &e : next.info.enums) next_enums.emplace(e.identity, &e);
+        for (auto offset : next.info.non_udt_offsets) {
+            auto key = RepresentationKey(next, ReloadType(next, offset));
+            if (key.empty()) continue;
+            auto [it, added] = representations.emplace(std::move(key), offset);
+            if (!added) it->second = TYPE_ELEM_UNDEFINED;
+        }
     }
-    for (size_t i = 0; i < max(old.enums.size(), next.enums.size()); i++) {
-        if (i == old.enums.size()) return cat("enum changed: ", next.enums[i].name);
-        if (i == next.enums.size() || old.enums[i] != next.enums[i])
-            return cat("enum changed: ", old.enums[i].name);
+
+    string CheckEnum(int index) {
+        if (!checked_enums.insert(index).second) return {};
+        auto &e = old.info.enums[index];
+        auto it = next_enums.find(e.identity);
+        if (it == next_enums.end() || e != *it->second) return cat("enum changed: ", e.name);
+        return {};
     }
-    auto udts_equal = SameItems(a.meta->udts, b.meta->udts, [](auto &u, auto &v) {
-        return string_view(u.name) == v.name && u.idx == v.idx && u.size == v.size &&
-               u.super_idx == v.super_idx && u.typeidx == v.typeidx &&
-               SameItems(u.fields, v.fields, [](auto &f, auto &g) {
-                   return string_view(f.name) == g.name && f.offset == g.offset &&
-                          f.bitoff == g.bitoff && f.bits == g.bits;
-               });
-    });
-    auto enums_equal = SameItems(a.meta->enums, b.meta->enums, [](auto &e, auto &f) {
-        return string_view(e.name) == f.name && e.flags == f.flags &&
-               SameItems(e.vals, f.vals, [](auto &v, auto &w) {
-                   return string_view(v.name) == w.name && v.val == w.val;
-               });
-    });
-    if (old.classes != next.classes || !udts_equal || !enums_equal || !SameTypeTable(a, b))
-        return "the program's set of types changed";
-    return {};
-}
+
+    string CheckEnums(const vector<int> &enums) {
+        for (auto index : enums) {
+            if (auto cause = CheckEnum(index); !cause.empty()) return cause;
+        }
+        return {};
+    }
+
+    string CheckClass(int index) {
+        if (!checked_classes.insert(index).second) return {};
+        auto &c = old.info.classes[index];
+        auto &layout = c.layout;
+        auto it = next_classes.find(layout.identity);
+        if (it == next_classes.end() || layout != it->second->layout ||
+            !it->second->dispatch_complete || (layout.family_index >= 0 && layout.family.empty()) ||
+            std::any_of(layout.ancestors.begin(), layout.ancestors.end(),
+                        [](auto &id) { return id.empty(); }) ||
+            std::any_of(layout.fields.begin(), layout.fields.end(),
+                        [](auto &f) { return f.type.empty(); }))
+            return cat("type changed: ", c.name);
+        if (auto cause = CheckEnums(c.identity_enums); !cause.empty()) return cause;
+        if (auto cause = CheckEnums(c.field_enums); !cause.empty()) return cause;
+        for (auto child : c.inline_structs) {
+            if (auto cause = CheckClass(child); !cause.empty()) return cause;
+        }
+        auto &family = c.layout.family;
+        if (!family.empty() && checked_families.insert(family).second) {
+            // The stored family index can name any member, even one not in use now.
+            auto count = [&](const Class &member) { return member.layout.family == family; };
+            auto &members = old.info.classes;
+            auto &new_members = next.info.classes;
+            if (std::count_if(members.begin(), members.end(), count) !=
+                std::count_if(new_members.begin(), new_members.end(), count))
+                return cat("type changed: ", c.name);
+            for (auto [i, member] : enumerate(members)) {
+                if (count(member)) {
+                    if (auto cause = CheckClass((int)i); !cause.empty()) return cause;
+                }
+            }
+        }
+        return {};
+    }
+
+    string MapObject(VM &vm, const DynAlloc &obj, type_elem_t &mapped) {
+        if (auto it = offsets.find(obj.tti); it != offsets.end()) {
+            mapped = it->second;
+            return {};
+        }
+        auto &type = obj.ti(vm);
+        if (type.t == RTT_CLASS) {
+            if (auto cause = CheckClass(type.structidx); !cause.empty()) return cause;
+            auto &c = old.info.classes[type.structidx];
+            auto target = next_classes.find(c.layout.identity)->second;
+            mapped = type.is_nil ? target->nil_offset : target->offset;
+        } else {
+            if (type.t == RTT_VECTOR) {
+                auto elem = &vm.GetTypeInfo(type.subt);
+                if (RTIsStruct(elem->t)) {
+                    if (auto cause = CheckClass(elem->structidx); !cause.empty()) return cause;
+                }
+                while (elem->t == RTT_VECTOR) elem = &vm.GetTypeInfo(elem->subt);
+                if (elem->t == RTT_INT && elem->enumidx >= 0) {
+                    if (auto cause = CheckEnum(elem->enumidx); !cause.empty()) return cause;
+                } else if (RTIsUDT(elem->t)) {
+                    if (auto cause = CheckEnums(old.info.classes[elem->structidx].identity_enums);
+                        !cause.empty()) return cause;
+                }
+            }
+            // Codegen places the fixed entries first, ending with the second string entry.
+            if (obj.tti <= TYPE_ELEM_STRING_CONST) mapped = obj.tti;
+            else {
+                auto it = representations.find(RepresentationKey(old, type));
+                mapped = it == representations.end() ? TYPE_ELEM_UNDEFINED : it->second;
+            }
+        }
+        if (mapped < 0) return cat("type changed: ", vm.ProperTypeName(type));
+        offsets.emplace(obj.tti, mapped);
+        return {};
+    }
+};
 
 // Functions store code addresses, and typeids store offsets into one compile's type table.
 // With slots, inspect a value. Without slots, inspect the type of a vector element.
@@ -321,27 +410,44 @@ struct HotReloadSession {
             if (!promotions.empty()) return cat("live promotion of ", promotions.front());
         }
         if (next.meta->specidents.size() > global_capacity) return "not enough global slots";
-        return ChangedTypes(old, next);
+        return {};
     }
 
-    string CheckState(VM &vm) const {
+    using Fixups = vector<pair<DynAlloc *, type_elem_t>>;
+
+    string CheckState(VM &vm, const ReloadProgram &next, Fixups *fixups = nullptr) const {
         if (vm.workers_started) return "worker threads have started";
         auto &old = programs[active];
+        StateTypes types(old, next);
         for (size_t i = 0; i < Resume(vm); i++) {
-            for (auto &v : old.Statement(i).variables) {
+            auto &new_vars = next.Statement(i).variables;
+            for (auto [j, v] : enumerate(old.Statement(i).variables)) {
+                if (v.type.empty()) {
+                    if (!v.width) continue;
+                    // No stable identity. Only nil can transfer, and both types must allow it.
+                    auto &type = vm.GetVarTypeInfo(v.slot);
+                    auto next_offset = next.meta->specidents[new_vars[j].slot].typeidx;
+                    if (!type.is_nil || vm.fvars_ptr[v.slot].refnil() ||
+                        !ReloadType(next, (type_elem_t)next_offset).is_nil)
+                        return cat("type changed: ", vm.ProperTypeName(type));
+                    continue;
+                }
+                if (auto cause = types.CheckEnums(v.enums); !cause.empty()) return cause;
+                if (!v.width) continue;
+                auto &type = vm.GetVarTypeInfo(v.slot);
                 // A pre-declaration writes no value. Its initializer has its own statement.
-                if (!v.width || v.predeclaration) continue;
-                if (auto value = UnmappedValue(vm, vm.GetVarTypeInfo(v.slot), vm.fvars_ptr + v.slot))
-                    return cat(value, " value in variable ", v.name);
+                if (!v.predeclaration) {
+                    if (auto value = UnmappedValue(vm, type, vm.fvars_ptr + v.slot))
+                        return cat(value, " value in variable ", v.name);
+                }
+                if (RTIsStruct(type.t)) {
+                    if (auto cause = types.CheckClass(type.structidx); !cause.empty()) return cause;
+                }
             }
         }
         for (auto allocation : vm.pool.findleaks()) {
             auto obj = (DynAlloc *)allocation;
             auto &type = obj->ti(vm);
-            if (type.t == RTT_CLASS) {
-                if (auto value = UnmappedField(vm, type, ((LObject *)obj)->FieldSlots()))
-                    return cat(value, " value in object of type ", vm.StructName(type));
-            }
             if (type.t == RTT_VECTOR) {
                 auto elem = &vm.GetTypeInfo(type.subt);
                 auto leaf = elem;
@@ -351,6 +457,13 @@ struct HotReloadSession {
                 if (auto value = UnmappedValue(vm, *leaf, nullptr, leaf == elem))
                     return cat("live vector of ", value, "s: ", vm.ProperTypeName(type));
             }
+            type_elem_t mapped;
+            if (auto cause = types.MapObject(vm, *obj, mapped); !cause.empty()) return cause;
+            if (type.t == RTT_CLASS) {
+                if (auto value = UnmappedField(vm, type, ((LObject *)obj)->FieldSlots()))
+                    return cat(value, " value in object of type ", vm.StructName(type));
+            }
+            if (fixups && obj->tti != mapped) fixups->emplace_back(obj, mapped);
         }
         return {};
     }
@@ -418,7 +531,7 @@ struct HotReloadSession {
             return false;
         }
         auto cause = CheckCode(vm, next);
-        if (cause.empty()) cause = CheckState(vm);
+        if (cause.empty()) cause = CheckState(vm, next);
         if (!cause.empty()) {
             Refuse(cause);
             return false;
@@ -428,7 +541,7 @@ struct HotReloadSession {
         return true;
     }
 
-    void Swap(VM &vm, size_t index, bool evaluate) {
+    void Swap(VM &vm, size_t index, bool evaluate, const Fixups &fixups) {
         assert(vm.fvar_def_backup.empty() && vm.fun_id_stack.empty());
         auto ordinal = Resume(vm);
         auto &old = programs[active];
@@ -441,6 +554,8 @@ struct HotReloadSession {
                 std::copy_n(vm.fvars_ptr + v.slot, v.width, slots.begin() + new_vars[j].slot);
             }
         }
+        // All checks and allocations are complete. No VM code runs during the swap.
+        for (auto [obj, mapped] : fixups) obj->tti = mapped;
         active = index;
         std::copy(slots.begin(), slots.end(), vm.fvars_ptr);
         vm.vma.meta = next.meta;
@@ -456,11 +571,12 @@ struct HotReloadSession {
 
     void Apply(VM &vm) {
         assert(vm.hot_reload_left && vm.hot_reload_pending);
+        Fixups fixups;
         if (evaluating) {
             fflush(stdout);
             auto cause = CheckCode(vm, programs[plain]);
-            if (cause.empty()) cause = CheckState(vm);
-            if (cause.empty()) Swap(vm, plain, false);
+            if (cause.empty()) cause = CheckState(vm, programs[plain], &fixups);
+            if (cause.empty()) Swap(vm, plain, false, fixups);
             else {
                 // Skip the evaluated line even when its module must stay active.
                 vm.hot_reload_resume = (int)programs[active].CodeOrdinal(Resume(vm));
@@ -471,7 +587,7 @@ struct HotReloadSession {
             return;
         }
         assert(candidate);
-        if (auto cause = CheckState(vm); !cause.empty()) {
+        if (auto cause = CheckState(vm, *candidate, &fixups); !cause.empty()) {
             Refuse(cause);
             candidate.reset();
             return;
@@ -479,7 +595,7 @@ struct HotReloadSession {
         evaluating = candidate->evaluation.has_value();
         programs.push_back(std::move(*candidate));
         candidate.reset();
-        Swap(vm, programs.size() - 1, evaluating);
+        Swap(vm, programs.size() - 1, evaluating, fixups);
         if (!evaluating) {
             programs[plain].info.sources.clear();
             plain = active;

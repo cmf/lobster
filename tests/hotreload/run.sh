@@ -121,8 +121,18 @@ wait_line() {
 
 change() {
     # Literal substitution, including embedded newlines.
+    edit_file=${3:-main.lobster}
     FROM=$1 TO=$2 perl -0pe 's/\Q$ENV{FROM}\E/$ENV{TO}/ or die "pattern not found\n"' \
-        main.lobster > main.next && mv main.next main.lobster
+        "$edit_file" > main.next && mv main.next "$edit_file"
+}
+
+add_type() {
+    change 'def warmup():' "class Added$1:
+    x:int
+
+def warmup():
+    let extra$1 = Added$1 { 1 }
+    assert extra$1.x == 1"
 }
 
 reload_test() (
@@ -135,8 +145,42 @@ reload_test() (
     result=new
     case "$n" in
         1|9|13) result='new 42' ;;
+        10) result='new Child{42} child true base false' ;;
+        16) result='new [a_member] [b_member]' ;;
         19) result='new 2 7' ;;
         21) result='new 42 2.5 abc (3, 4)' ;;
+        64) result='new value 42' ;;
+        67) result='new Tree{[Tree{[]}]}' ;;
+        68) result='new Handles{[], []}' ;;
+        71) result='new []' ;;
+        73) result='old Holder{Snack{apple}}' ;;
+        74) result='new nil' ;;
+        75|76) result='old true feline' ;;
+        77|78) result='new true feline feline' ;;
+        80) result='old apple' ;;
+        81) result='old [[Point{1, 2}]]' ;;
+        82) result='old [apple]' ;;
+        83) result='old []' ;;
+        84|86) result='old true' ;;
+        85|89) result='old TagF{9, nil} true' ;;
+        87) result='new true false' ;;
+        90|91) result='old Tag{9}' ;;
+        92) result='old holder' ;;
+        93) result='old type id' ;;
+        94|95) result='new nil 7' ;;
+        96) result='old Tag{9}' ;;
+        97) result='old []' ;;
+        98) result='old Tag{0}' ;;
+        100) result='old nil' ;;
+        101|102) result='old true' ;;
+        103) result='old 0' ;;
+        104) result='new 42 true' ;;
+        105) result='old 99' ;;
+        106) result='new 0' ;;
+        107|111) result='new 99' ;;
+        108|109|110) result='old true' ;;
+        112|113) result='new 17' ;;
+        114|116) result='old 17' ;;
     esac
     fixture=$n
     case "$n" in
@@ -144,6 +188,14 @@ reload_test() (
         32|33) fixture=31 ;;
         35) fixture=34 ;;
         37) fixture=36 ;;
+        61) fixture=60 ;;
+        76|77|78) fixture=75 ;;
+        86|87) fixture=84 ;;
+        89) fixture=85 ;;
+        95|96|97|98|100) fixture=94 ;;
+        106|108) fixture=105 ;;
+        109) fixture=107 ;;
+        114|116) fixture=112 ;;
     esac
     if [ -f "$cases/$fixture.lobster" ]; then
         cp "$cases/$fixture.lobster" main.lobster || exit 1
@@ -165,6 +217,27 @@ reload_test() (
     case "$n" in
         30) change 'var pick' 'nonlocal var pick' || exit 1 ;;
         33) change 'nonlocal var item:P = ' 'var item:P = ' || exit 1 ;;
+        61) change 'let keep = Item { 42 }
+print keep' '' || exit 1 ;;
+        75) change ' {pet.label()}' '' || exit 1 ;;
+        76) change ' {identify(pet)}' '' || exit 1 ;;
+        77) change 'Cat<T>' Cat && change 'Cat<int>' Cat &&
+            change 'data:T' 'data:int' || exit 1 ;;
+        86) change 'Tag<F>' 'Tag<[F]>' && change 'Tag<F>' 'Tag<[F]>' || exit 1 ;;
+        95) change '-> Tag<T>?' '-> [Tag<T>]?' || exit 1 ;;
+        96) change 'return nil' 'return Tag<T> {}' || exit 1 ;;
+        97) change '-> Tag<T>?: return nil' '-> [Tag<T>]?: return []' || exit 1 ;;
+        98) change 'class Tag<T>' 'struct Tag<T>' && change 'n = 9' 'n = 0' &&
+            change '-> Tag<T>?: return nil' '-> Tag<T>: return Tag<T> {}' || exit 1 ;;
+        106) change '[Number { 99 }]' '[]' && change 'keep[0].n' 'length(keep)' || exit 1 ;;
+        108) change 'keep:[Number] = [Number { 99 }]' 'keep:[Choice] = [Number { 99 }]::Choice' &&
+            change 'keep[0].n' 'keep[0] is Number' || exit 1 ;;
+        109) change 'choice:Number' 'choice:Choice' &&
+            change 'keep[0].choice.n' 'keep[0].choice is Number' || exit 1 ;;
+        112|116) printf '%s\n' 'let stamp:Stamp = Stamp {}' 'print read_stamp() == typeof string' >> main.lobster ;;
+        113) printf '%s\n' 'let id:typeid = make_id()' 'print id == typeof string' >> main.lobster ;;
+        114) change 'run()' 'let stamp:Stamp = Stamp {}
+run()' || exit 1 ;;
     esac
     set -- "$bin" --hot-reload main.lobster
     case "$n" in
@@ -189,11 +262,9 @@ import "first.lobster"' || exit 1 ;;
            change 'f<int>()' 'f<float>()' || exit 1 ;;
         7) reason='live promotion of p'; result=old ;;
         8) reason='worker threads have started'; result=old ;;
-        10) reason='type changed: Added'; result=old
-            change 'def version' 'class Added:
-    a:int
-
-def version' || exit 1 ;;
+        10) add_type 1 && change 'def version(): return "old"' 'def version():
+    print "after id {typeof Child}"
+    return "new {obj} {obj.name()} {obj is Child} {base.name()} {base is Child}"' || exit 1 ;;
         11) reason='type changed: P'; result='old 42'
             change '    x:int
     y:int' '    y:int
@@ -204,10 +275,9 @@ def version' || exit 1 ;;
 print(P { x: 1 })' || exit 1 ;;
         15) reason='completed statement changed at '; result=old
             change 'x:float' x || exit 1 ;;
-        16) reason='enum changed: E'; result=old
-            change 'import "a.lobster"
+        16) change 'import "a.lobster"
 import "b.lobster"' 'import "b.lobster"
-import "a.lobster"' || exit 1 ;;
+import "a.lobster"' && change 'return "old"' 'return "new {a} {b}"' || exit 1 ;;
         17) reason='function value in variable item'; result=old ;;
         18) reason='program uses static'; result=old ;;
         19) change '    x:int' '    x:int
@@ -254,10 +324,84 @@ def version(): return "new {object.value()} {extra()}"' || exit 1 ;;
                 reason='completed statement changed at '; result=old
                 change 'print "first"' 'print "changed"' || exit 1
             fi ;;
+        60|61|71) change '    value:int' '    value:int
+    extra:int = 0' || exit 1
+            if [ "$n" -eq 60 ]; then reason='type changed: Item'; result=old; fi ;;
+        62) reason='type changed: Handle'; result=old
+            change 'resource<tcplistener>' 'resource<tcpsocket>' || exit 1 ;;
+        63) reason='type changed: Shape'; result=old
+            change 'let keep:Shape' 'struct Square : Shape
+    side:int
+let keep:Shape' || exit 1 ;;
+        64|67|68) change 'def version' 'class Added:
+    x:int
+
+def version' || exit 1 ;;
+        65) reason='type changed: Point'; result=old
+            change 'x = 7' 'x = "seven"' || exit 1 ;;
+        66) reason='type changed: Point'; result=old
+            change '    x:int
+    y:int' '    y:int
+    x:int' || exit 1 ;;
+        69) reason='type changed: C'; result='old 42'
+            change 'class B : A' 'class A2 : A
+class B : A2' || exit 1 ;;
+        70) change '        print text' '        if exists([1, 2], fn(k): k == 1): print "anonymous"
+        print text' loop.lobster || exit 1 ;;
+        72|73|80|82|83) change '    apple
+    banana' '    banana
+    apple' || exit 1
+            if [ "$n" -ne 72 ]; then reason='enum changed: Fruit'; fi ;;
+        74) change '    x:int' '    x:int
+    label:string' || exit 1 ;;
+        75|76|77) change 'def pick() -> Animal: return cat()' \
+                'def pick() -> Animal: return Animal { 5 }' || exit 1
+            if [ "$n" -ne 77 ]; then reason='type changed: Cat'; fi ;;
+        81) reason='type changed: Point'
+            change '    x:int
+    y:int' '    y:int
+    x:int' || exit 1 ;;
+        84|86) reason='type changed: Tag;'
+            before=F after=G
+            if [ "$n" -eq 86 ]; then before='[F]' after='[G]'; fi
+            change "return Tag<$before> {}" 'return Root {}' &&
+                change "is Tag<$before>" "is Tag<$after>" || exit 1 ;;
+        85) reason='type changed: TagF;'
+            change 'class TagF = Tag<F>' 'class TagF = Tag<G>' || exit 1 ;;
+        87) change 'return "old {a is Tag<F>}"' 'return "new {a is Tag<F>} {a is Tag<G>}"' || exit 1 ;;
+        89) reason='type changed: TagF;'
+            change 'class TagF = Tag<F>' 'def F(i:int, j:int) -> int
+class TagF = Tag<F>' || exit 1 ;;
+        90) reason='type changed: Tag;'
+            change 'fn(x:int): x + 1' 'fn(x:string): x + "!"' || exit 1 ;;
+        91|92|93)
+            case "$n" in
+                91) reason='type changed: Tag;' ;;
+                92) reason='type changed: Stamp;' ;;
+                93) reason='type or definition changed for variable id;' ;;
+            esac
+            change 'typeof A' 'typeof B' || exit 1 ;;
+        96) reason='type changed: Tag?;' ;;
+        97) reason='type changed: [Tag]?;' ;;
+        98) reason='type changed: Tag;' ;;
+        100) reason='type changed: Tag?;'
+            change '-> Tag<T>?: return nil' '-> Tag<T>: return Tag<T> {}' || exit 1 ;;
+        101) reason='typeid value in variable id;' ;;
+        102) reason='typeid value in object of type Holder;' ;;
+        103) reason='live vector of typeids: [typeid];' ;;
+        104) change 'def version(): return "old {nums[0][0][0]}"' 'def version():
+    let ids = [[[typeof int]]]
+    return "new {nums[0][0][0]} {ids[0][0][0] == typeof int}"' || exit 1 ;;
+        108) reason='live vector of typeids: [Choice];' ;;
+        109) reason='live vector of typeids: [Outer];' ;;
+        110) reason='live vector of typeids: [Number];' ;;
+        114) reason='typeid value in variable stamp;' ;;
+        116) reason='access of `stamp` before being initialized'
+            change 'return "old 17"' 'return "new {read_stamp() == typeof string}"' || exit 1 ;;
     esac
     case "$n" in
-        2|19|36|37) ;;
-        13) change 'ready 0' 'ready 1' || exit 1 ;;
+        2|10|16|19|36|37|87|94|95|104|105|116) ;;
+        13) add_type 1 && change 'ready 0' 'ready 1' || exit 1 ;;
         *) change 'return "old' 'return "new' || exit 1 ;;
     esac
     case "$n" in
@@ -266,10 +410,19 @@ def version(): return "new {object.value()} {extra()}"' || exit 1 ;;
         *) kill -USR1 "$pid" || exit 1 ;;
     esac
     if [ "$n" = 13 ]; then
-        wait_line "$output" 'ready 1' && change 'ready 1' 'ready 2' && kill -USR1 "$pid" &&
-        wait_line "$output" 'ready 2' && change 'ready 2' 'new' && kill -USR1 "$pid" || exit 1
+        wait_line "$output" 'ready 1' && add_type 2 &&
+            change 'ready 1' 'ready 2' && kill -USR1 "$pid" &&
+        wait_line "$output" 'ready 2' && add_type 3 &&
+            change 'ready 2' 'new' && kill -USR1 "$pid" || exit 1
         expected=3
     fi
+    case "$n" in
+        94|95) wait_line "$output.err" 'hot reload: reloaded' &&
+            change 'def version(): return "old {stash}"' 'class Added:
+    n = 7
+def version(): return "new {stash} {Added {}.n}"' && kill -USR1 "$pid" || exit 1
+            expected=2 ;;
+    esac
     if [ -n "$reason" ]; then
         wait_line "$output.err" "$reason" && touch done || exit 1
         expected=0
@@ -286,6 +439,9 @@ def version(): return "new {object.value()} {extra()}"' || exit 1 ;;
         4) [ "$(grep -Fxc 42 "$output")" -eq 1 ] ;;
         5) grep -Eq 'completed statement changed at .*/first.lobster:1;' "$output.err" &&
            [ "$(grep -Fxc first "$output")" -eq 1 ] ;;
+        10) [ "$(grep '^before id ' "$output" | cut -d' ' -f3)" != \
+              "$(grep '^after id ' "$output" | cut -d' ' -f3)" ] ;;
+        13) [ "$(grep '^id ' "$output" | sort -u | wc -l)" -eq 4 ] ;;
         24) ! grep -Eq 'type changed: (First|Last)' "$output.err" ;;
         29|30) grep -Eq 'completed statement changed at .*/main.lobster:1;' "$output.err" &&
             if [ "$n" -eq 29 ]; then grep -Fxq '1 110' "$output";
@@ -297,6 +453,12 @@ def version(): return "new {object.value()} {extra()}"' || exit 1 ;;
         36|37) printf '%s\n' first ready "$result" | cmp - "$output" &&
             [ "$(grep -Fc 'warning: use `let` to declare `startup`' "$output.err" || :)" -eq 1 ] &&
             [ "$(grep -Fc 'warning: use `let` to declare `reload_note`' "$output.err" || :)" -eq 1 ] ;;
+        60|62|63|65|66|69|73|75|76|80|81|82|83|84|85|86|89|90|91|92|93|96|97|98|100|101|102|103|108|109|110|114)
+            ! grep -Fq 'hot reload compile error:' "$output.err" &&
+            [ "$(grep -Fxc ready "$output")" -eq 1 ] ;;
+        70) grep -Fxq anonymous "$output" ;;
+        94|95|105) printf '%s\n' ready ready "$result" | cmp - "$output" ;;
+        112|113|116) printf '%s\n' ready "$result" true | cmp - "$output" ;;
     esac
 )
 
@@ -402,6 +564,29 @@ evaluation_test() (
 print(count > 0)' || exit 1 ;;
         59) printf '%s\n' 'var note = 3' 'print note' > main.lobster &&
             cat "$cases/evaluation.lobster" >> main.lobster || exit 1 ;;
+        79|99) if [ "$n" -eq 79 ]; then
+                ready='entry old false other animal'
+                cp "$cases/75.lobster" main.lobster &&
+                    change 'let pet = pick()' 'var pet:Animal = Animal { 5 }' || exit 1
+            else
+                ready='entry old nil'
+                cp "$cases/94.lobster" main.lobster || exit 1
+            fi
+            cat >> main.lobster <<'EOF'
+def run():
+    print "entry {version()}"
+    flush_output()
+    while not exists_file("done"):
+        if hot_reload(): return
+run()
+EOF
+            ;;
+        88) ready='entry old Root{9}'
+            cp "$cases/88.lobster" main.lobster || exit 1 ;;
+        115) ready=ready
+            cp "$cases/105.lobster" main.lobster &&
+                cp "$cases/loop.inc" loop.lobster &&
+                printf '%s\n' 'import "loop.lobster"' 'run()' >> main.lobster || exit 1 ;;
         *) cp "$cases/evaluation.lobster" main.lobster || exit 1 ;;
     esac
     output="$dir/out" input=commands
@@ -414,8 +599,7 @@ print(count > 0)' || exit 1 ;;
         49) printf '%s\n' 'count += 5' >&3 && wait_line "$output" 'entry old 6' || exit 1 ;;
         50) printf '%s\n' 'unknown_name' '[app]' >&3 &&
             wait_line "$output.err" 'unknown identifier `unknown_name`' &&
-            wait_line "$output.err" "hot reload refused: the program's set of types changed" ||
-            exit 1 ;;
+            wait_line "$output" '[State' || exit 1 ;;
         51) printf '%s\n' 'var another = 10' 'let constant = 10' 'def unused(): return 7' >&3 &&
             wait_line "$output.err" 'nothing to evaluate' || exit 1 ;;
         52) change 'return "old"' 'return "new"' && printf '%s\n' 'version()' >&3 || exit 1
@@ -455,6 +639,20 @@ print(count > 0)' || exit 1 ;;
             wait_line "$output.err" 'unknown identifier `unknown_name`' || exit 1 ;;
         59) printf '%s\n' '40 + 2' '7' '9' 'assert true' >&3 &&
             wait_line "$output.err" 'assert will always succeed with constant value:' || exit 1 ;;
+        79) printf '%s\n' 'pet = cat()' >&3 &&
+            wait_line "$output" 'entry old true feline feline' || exit 1 ;;
+        88) printf '%s\n' 'a = Tag<F> {}' >&3 && wait_line "$output" 'entry old Tag{9}' &&
+            change 'return "old {a}"' 'return "new {a is Tag<G>}"' &&
+            printf '%s\n' ':reload' >&3 &&
+            wait_line "$output.err" 'hot reload refused: type changed: Tag;' || exit 1 ;;
+        99|115)
+            if [ "$n" -eq 99 ]; then printf '%s\n' 'stash' >&3 || exit 1
+            else printf '%s\n' 'keep[0].n' >&3 || exit 1; fi
+            while [ "$(grep -Fxc "$ready" "$output")" -lt 2 ]; do
+                ! grep -Eq 'hot reload (refused|evaluation):' "$output.err" &&
+                    kill -0 "$pid" 2>/dev/null || exit 1
+                sleep 0.02
+            done ;;
     esac
     touch done || exit 1
     if [ "$n" -eq 52 ]; then
@@ -469,7 +667,8 @@ print(count > 0)' || exit 1 ;;
     case "$n" in
         48) printf '%s\n' 'entry old 1' 42 'entry old 1' 'end 1' | cmp - "$output" ;;
         49) printf '%s\n' 'entry old 1' 6 'entry old 6' 'end 6' | cmp - "$output" ;;
-        50) printf '%s\n' 'entry old 1' 'end 1' | cmp - "$output" &&
+        50) printf '%s\n' 'entry old 1' '[State{42}]' 'entry old 1' 'end 1' |
+                cmp - "$output" &&
             printf '%s\n' 'print "NOT RUN"' > leave.commands || exit 1
             input="$dir/leave.commands"
             run_case evaluation-leave-refusal "$dir/out.leave" hot &&
@@ -496,7 +695,56 @@ print(count > 0)' || exit 1 ;;
         59) [ "$(grep -Fc 'warning: use `let` to declare `note`' "$output.err")" -eq 1 ] &&
             [ "$(grep -Fc 'warning: assert will always succeed with constant value:' "$output.err")" -eq 1 ] &&
             grep -Fxq 42 "$output" && grep -Fxq 7 "$output" && grep -Fxq 9 "$output" ;;
+        79) printf '%s\n' "$ready" 'Cat{5, 7}' 'entry old true feline feline' | cmp - "$output" &&
+            grep -Fq 'cannot restore program after evaluation: type changed: Cat;' "$output.err" ;;
+        88) printf '%s\n' "$ready" 'Tag{9}' 'entry old Tag{9}' | cmp - "$output" &&
+            grep -Fq 'cannot restore program after evaluation: type changed: Tag;' "$output.err" &&
+            ! grep -Fq 'hot reload: reloaded' "$output.err" ;;
+        99) printf '%s\n' "$ready" nil "$ready" | cmp - "$output" &&
+            ! grep -Fq 'cannot restore program after evaluation' "$output.err" ;;
+        115) printf '%s\n' ready 99 ready 'old 99' | cmp - "$output" &&
+            ! grep -Fq 'cannot restore program after evaluation' "$output.err" ;;
     esac
+)
+
+vector_storage_test() (
+    n=$1
+    dir="$tmp/reload-$n"
+    mkdir "$dir" && cd "$dir" || exit 1
+    output="$dir/out" input=commands
+    message='hot reload: reloaded'
+    command=:reload
+    result=0
+    case "$n" in
+        117|121) rows='let rows:[[Stamp]] = []' ;;
+        118) rows='let rows:[[[Stamp]]] = []' ;;
+        119) rows='let rows:[[Stamp]?] = [nil]'; result=1 ;;
+        120) rows='let rows:[[Stamp]] = [[Stamp {}]]'; result=1
+            message='hot reload refused: live vector of typeids: [Stamp]; restart the program to apply changes' ;;
+        122) rows='let rows:[[fty]] = []'
+            message='hot reload refused: live vector of functions: [[function]]; restart the program to apply changes' ;;
+        123) rows='let rows:[[typeid]] = []' ;;
+    esac
+    if [ "$n" -eq 121 ]; then
+        command=rows.length
+        message=
+        result='0
+0'
+    fi
+    case "$n" in
+        122) printf '%s\n' 'def fty() -> int' ;;
+        123) ;;
+        *) printf '%s\n' 'struct Stamp:' '    id = typeof string' ;;
+    esac > main.lobster
+    printf '%s\n' "$rows" 'while not hot_reload(): break' 'print rows.length' >> main.lobster &&
+        printf '%s\n' "$command" > commands || exit 1
+    launch "$bin" --hot-reload main.lobster
+    finish && clean "$output" "$output.err" &&
+        printf '%s\n' "$result" | cmp - "$output" || exit 1
+    {
+        printf 'hot reload: pid %s\n' "$pid"
+        if [ -n "$message" ]; then printf '%s\n' "$message"; fi
+    } | cmp - "$output.err"
 )
 
 terminal_test() (
@@ -513,11 +761,12 @@ else
 fi
 
 passed=0 failed=0
-for test in state builtin $(seq 1 59) $terminal_tests; do
+for test in state builtin $(seq 1 123) $terminal_tests; do
     case "$test" in
         state|builtin) set -- "${test}_test" ;;
         4[0-7]) set -- restart_test "$test" ;;
-        4[89]|5[0-9]) set -- evaluation_test "$test" ;;
+        4[89]|5[0-9]|79|88|99|115) set -- evaluation_test "$test" ;;
+        11[7-9]|12[0-3]) set -- vector_storage_test "$test" ;;
         tty-*) set -- terminal_test "$test" ;;
         *) set -- reload_test "$test" ;;
     esac

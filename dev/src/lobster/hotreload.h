@@ -10,6 +10,7 @@ struct HotReloadInfo {
         string name, type;
         int slot, width;
         bool predeclaration;
+        vector<int> enums;
     };
     struct Statement {
         optional<string> signature;
@@ -37,7 +38,8 @@ struct HotReloadInfo {
         string name;
         ClassLayout layout;
         type_elem_t offset, nil_offset;
-        bool operator==(const Class &) const = default;
+        bool dispatch_complete;
+        vector<int> identity_enums, field_enums, inline_structs;
     };
     struct Enumeration {
         string name, identity;
@@ -52,7 +54,7 @@ struct HotReloadInfo {
     vector<Enumeration> enums;
     string static_kind;
     vector<string> duplicate_types;
-    vector<bool> code_positions;
+    vector<type_elem_t> non_udt_offsets;
 };
 
 extern string BeginHotReload();

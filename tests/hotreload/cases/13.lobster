@@ -1,3 +1,6 @@
+def warmup():
+    pass()
+warmup()
 class Data:
     text:string
     num:int
@@ -6,6 +9,7 @@ def version(): return "ready 0"
 def run():
     let ver = version()
     assert data.text == "constant"
+    print "id {typeof Data}"
     if ver == "new":
         print "new {data.num}"
         return

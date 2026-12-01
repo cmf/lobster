@@ -41,26 +41,42 @@ struct HotReloadInfoBuilder {
         // The parser requires at least one value in a valid enum.
         return Identity(e.name, e.vals.empty() ? string() : File(e.vals[0]->line));
     }
-    string UDTIdentity(const UDT &udt) const {
+    // An empty key means the type has no stable identity across compiles.
+    string UDTIdentity(const UDT &udt, vector<int> *enums = nullptr) const {
         auto key = Identity(udt.g.name, File(udt.g.line));
-        for (auto t : udt.bound_generics) Part(key, TypeKey(t));
+        for (auto t : udt.bound_generics) {
+            auto arg = TypeKey(t, false, enums, true);
+            if (arg.empty()) return {};
+            Part(key, arg);
+        }
         return key;
     }
-    string TypeKey(UnTypeRef type, bool parsed = false) const {
+    string TypeKey(UnTypeRef type, bool parsed = false, vector<int> *enums = nullptr,
+                   bool specializer = false) const {
         if (type.Null()) return "absent";
         string key;
-        Number(key, type->t);
+        // A struct name is the same in source and in type keys, regardless of inline storage.
+        Number(key, IsStruct(type->t) ? V_STRUCT_S : type->t);
         if (type->Wrapped() || type->t == V_TYPEID) {
-            Part(key, TypeKey(type->sub, parsed));
+            auto sub = TypeKey(type->sub, parsed, enums, specializer);
+            if (sub.empty()) return {};
+            Part(key, sub);
         } else if (type->IsEnum()) {
+            if (enums) enums->push_back(type->e->idx);
             Part(key, EnumIdentity(*type->e));
         } else if (IsUDT(type->t)) {
-            Part(key, UDTIdentity(*type->udt));
+            auto identity = UDTIdentity(*type->udt, enums);
+            if (identity.empty()) return {};
+            Part(key, identity);
             if (parsed) Part(key, type->udt->name);
+        } else if ((parsed || specializer) && type->t == V_FUNCTION && type->sf) {
+            auto f = type->sf->parent;
+            // An inferred lambda has only a generated name. It can change between compiles.
+            if (specializer && !f->istype) return {};
+            Part(key, Identity(f->name, File(type->sf->overload->declared_at)));
+            if (specializer) Number(key, f->nargs());
         } else if (type->t == V_RESOURCE && type->rt) {
             Part(key, type->rt->name);
-        } else if (parsed && type->t == V_FUNCTION && type->sf) {
-            Part(key, Identity(type->sf->parent->name, File(type->sf->overload->declared_at)));
         } else if (parsed && type->t == V_TUPLE) {
             for (auto &elem : *type->tup) Part(key, TypeKey(elem.type, true));
         } else if (type->t == V_UUDT) {
@@ -255,9 +271,12 @@ struct HotReloadInfoBuilder {
                 for (auto &p : def->tsids) {
                     auto sid = p.sid;
                     if (sid->constprop || sid->id->scopelevel != 1) continue;
-                    entry.variables.push_back({ sid->id->name, TypeKey(sid->type),
-                                                sid->Idx(), ValWidth(sid->type),
-                                                Is<DefaultVal>(def->child) != nullptr });
+                    vector<int> enums;
+                    auto type = TypeKey(sid->type, false, &enums);
+                    entry.variables.push_back({ sid->id->name, std::move(type), sid->Idx(),
+                                                ValWidth(sid->type),
+                                                Is<DefaultVal>(def->child) != nullptr,
+                                                std::move(enums) });
                 }
             }
             executable.push_back(std::move(entry));
@@ -271,20 +290,36 @@ struct HotReloadInfoBuilder {
         }
         identities.clear();
         for (auto udt : st.udttable) {
-            auto identity = UDTIdentity(*udt);
-            if (!identities.insert(identity).second) info.duplicate_types.push_back(udt->g.name);
+            vector<int> identity_enums, field_enums, inline_structs;
+            auto identity = UDTIdentity(*udt, &identity_enums);
+            if (!identity.empty() && !identities.insert(identity).second)
+                info.duplicate_types.push_back(udt->g.name);
             auto root = udt->family_root;
             HotReloadInfo::ClassLayout layout { std::move(identity),
                 root ? UDTIdentity(*root) : string(), udt->g.is_struct, udt->g.is_abstract, {},
                 udt->numslots, root ? udt->FamilyIndex() : -1, {} };
-            for (auto super = udt->ssuperclass; super; super = super->ssuperclass)
+            bool dispatch_complete = true;
+            for (auto super = udt->ssuperclass; super; super = super->ssuperclass) {
                 layout.ancestors.push_back(UDTIdentity(*super));
+                if (udt->g.is_struct || udt->g.is_abstract || !dispatch_complete) continue;
+                // Switches and virtual calls use the same frozen subclass list. A type
+                // first seen in dead code can have an offset but be absent from that list.
+                auto &entries = super->dispatch_table;
+                auto &members = super->subudts;
+                if (std::any_of(entries.begin(), entries.end(), [&](auto &e) {
+                        return e->dispatch_root == super;
+                    }) && std::find(members.begin(), members.end(), udt) == members.end())
+                    dispatch_complete = false;
+            }
             for (auto [i, f] : enumerate(udt->sfields)) {
-                layout.fields.push_back({ udt->g.fields[i].id->name, TypeKey(f.type),
-                    f.slot, f.bits, f.bitoff, !f.type.Null() && IsStruct(f.type->t) });
+                auto inlined = !f.type.Null() && IsStruct(f.type->t);
+                if (inlined) inline_structs.push_back(f.type->udt->idx);
+                layout.fields.push_back({ udt->g.fields[i].id->name,
+                    TypeKey(f.type, false, &field_enums), f.slot, f.bits, f.bitoff, inlined });
             }
             info.classes.push_back({ udt->name, std::move(layout), cg.udt_type_offsets[udt->idx],
-                                     cg.udt_nil_type_offsets[udt->idx] });
+                cg.udt_nil_type_offsets[udt->idx], dispatch_complete, std::move(identity_enums),
+                std::move(field_enums), std::move(inline_structs) });
         }
         identities.clear();
         for (auto e : st.enumtable) {
@@ -294,18 +329,8 @@ struct HotReloadInfoBuilder {
             for (auto &v : e->vals) entry.members.push_back({ v->name, v->val });
             info.enums.push_back(std::move(entry));
         }
-        info.code_positions.resize(cg.type_table.size(), false);
-        constexpr auto function_slot = offsetof(TypeInfo, sfidx) / sizeof(type_elem_t);
-        constexpr auto vtable_slot = offsetof(TypeInfo, vtable_start) / sizeof(type_elem_t);
-        for (auto &[entry, offset] : cg.type_lookup) {
-            if (entry[0] == (type_elem_t)RTT_FUNCTION)
-                info.code_positions[offset + function_slot] = true;
-        }
-        for (auto &u : info.classes) {
-            for (auto offset : { u.offset, u.nil_offset }) {
-                if (offset >= 0) info.code_positions[offset + vtable_slot] = true;
-            }
-        }
+        // Codegen interns only non-UDT entries here. String constants use a fixed id.
+        for (auto &entry : cg.type_lookup) info.non_udt_offsets.push_back(entry.second);
         return true;
     }
 };

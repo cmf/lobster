@@ -695,10 +695,14 @@ struct AssignList : List {
 struct TypedSid {
     SpecIdent *sid;
     UnTypeRef giventype;
+    bool decl_withtype = false;
 };
 
 struct Define : Unary {
     vector<TypedSid> tsids;
+    // Parsed qualifiers for the reload signature. A pre-declaration and its initializer
+    // can share an Ident and a SpecIdent, but each Define keeps its own qualifiers.
+    bool decl_constant = false, decl_private = false, decl_preferfree = false;
     Define(const Line &ln, Node *_a) : Unary(ln, _a) {}
     void Dump(string &sd) const {
         for (auto &p : tsids) append(sd, p.sid->id->name, " ");

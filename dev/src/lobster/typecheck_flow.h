@@ -23,7 +23,10 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
     // leaves theirs here for Switch::TypeCheck to pick up.
     FlowBranch case_flow;
 
-    TypeCheckFlow() {}
+    bool record_hot_reload;
+    vector<vector<string>> hot_reload_promotions;
+
+    explicit TypeCheckFlow(bool record) : record_hot_reload(record) {}
 
     TypeRef TypeCheckBranch(bool iftrue, const Node *condition, Block *block, size_t reqret,
                             FlowBranch *fb = nullptr) {
@@ -150,7 +153,15 @@ struct TypeCheckFlow : virtual TypeCheckLocations {
     Node *Check(Block &node, size_t reqret, TypeRef /*parent_bound*/) {
         // Function scoping has been resolved by the declchecker, so no functions
         // need to be brought into scope here.
+        auto record = record_hot_reload && scopes.back().sf->parent == st.toplevel->parent &&
+                      scopes.back().sf->sbody == &node;
         for (auto &c : node.children) {
+            if (record) {
+                auto &promotions = hot_reload_promotions.emplace_back();
+                for (auto &flow : flowstack) {
+                    if (!flow.old->Equal(*UseFlow(flow))) promotions.push_back(flow.Name());
+                }
+            }
             TT(c, c != node.children.back() ? 0 : reqret, LT_ANY);
         }
         node.lt = node.children.back()->lt;

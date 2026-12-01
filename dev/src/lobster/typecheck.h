@@ -47,7 +47,8 @@ struct TypeChecker final : TypeCheckFunctions, TypeCheckCalls, TypeCheckConstruc
     using TypeCheckBuiltin::Check;
 
     TypeChecker(Parser &_p, SymbolTable &_st, const CompileOptions &opts)
-        : TypeCheckBase(*this, _p, _st, opts) {
+        : TypeCheckBase(*this, _p, _st, opts),
+          TypeCheckFlow(opts.hot_reload_info != nullptr) {
         st.type_check_call_back = [&](UDT &udt) {
             EnsureUDTChecked(udt, *scopes.back().call_context);
         };

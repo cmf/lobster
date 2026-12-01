@@ -481,16 +481,9 @@ struct CodeGenFunctions : virtual CodeGenBase {
         int ordinal = 0;
         auto leave = Label();
         for (auto c : sf.sbody->children) {
-            auto last = c == sf.sbody->children.back();
-            auto stmt = c;
-            if (last) {
-                auto ret = AssertIs<Return>(c);
-                assert(ret->sf == &sf);
-                stmt = ret->child;
-            }
+            auto stmt = HotReloadStatement(c, c == sf.sbody->children.back());
             auto def = Is<Define>(stmt);
-            if (Is<EnumRef>(stmt) || Is<GUDTRef>(stmt) || Is<UDTRef>(stmt) || Is<FunRef>(stmt) ||
-                (def && def->tsids.size() == 1 && def->tsids[0].sid->constprop)) {
+            if (HotReloadDeclaration(stmt)) {
                 GenStatDebug(c);
                 continue;
             }

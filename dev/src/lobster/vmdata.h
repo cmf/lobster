@@ -1241,6 +1241,7 @@ struct VM : VMBase {
 private:
     // Keys and values borrow only from metadata, which outlives this VM.
     map<string_view, vector<const VMUDT *>> udt_lookup;
+    friend struct HotReloadSession;
 
 public:
     span<const VMUDT *const> LookupUDTs(string_view name);
@@ -1248,6 +1249,7 @@ public:
     EngineShutdownFunctionPtr engine_shutdown = nullptr;
 
     bool (*hot_reload_hook)(VM &) = nullptr;
+    struct HotReloadSession *hot_reload_session = nullptr;
     bool hot_reload_pending = false;
     bool hot_reload_left = false;
     // The ordinal of the next top-level statement to run.

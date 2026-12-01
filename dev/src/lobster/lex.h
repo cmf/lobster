@@ -844,13 +844,20 @@ struct Lex : LoadedFile {
     // not what the error was about.
     void SuppressErrorsHere() { last_error_token = token_count; }
 
+    bool warnings_to_stderr = false;
     std::set<string> all_warnings;
     void Warn(string_view msg, const Line *ln = nullptr) {
         // Once there are errors, warnings are likely about what those left behind.
         if (num_errors) return;
         auto warning = Location(ln ? *ln : *this) + ": warning: " + msg;
         auto [_it, was_inserted] = all_warnings.insert(warning);
-        if (was_inserted) LOG_WARN(warning);
+        if (!was_inserted) return;
+        if (warnings_to_stderr) {
+            if (min_output_level <= OUTPUT_WARN) {
+                fprintf(stderr, "%s\n", warning.c_str());
+                fflush(stderr);
+            }
+        } else LOG_WARN(warning);
     }
 };
 

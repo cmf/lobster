@@ -58,6 +58,7 @@ struct CompileOptions {
     string index_file;
     // Emit a resumable top-level body for a libtcc session.
     bool hot_reload = false;
+    struct HotReloadInfo *hot_reload_info = nullptr;
 };
 
 // Compiles the source in `stringsource`, or the file `fn` when none is given (a view of

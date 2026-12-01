@@ -645,6 +645,9 @@ struct Parser {
         auto isconst = lex.token == T_CONST;
         lex.Next();
         auto def = new Define(lex, nullptr);
+        def->decl_constant = isconst;
+        def->decl_private = isprivate;
+        def->decl_preferfree = ispreferfree;
         bool has_predeclaration_init = false;
         for (;;) {
             // A variable declared at the file's top scope gets the namespace prefix like a
@@ -672,7 +675,7 @@ struct Parser {
             if (isconst)  id->constant = true;
             if (isprivate) id->isprivate = true;
             if (ispreferfree) id->preferfree = true;
-            def->tsids.push_back({ id->cursid, type });
+            def->tsids.push_back({ id->cursid, type, withtype });
             id->giventype = type;
             if (!IsNext(T_COMMA)) break;
             if (iscond)
@@ -2169,7 +2172,8 @@ struct Parser {
         else
             init = ErrorExp("for loop takes at most an element and index variable");
         auto def = new Define(lex, init);
-        def->tsids.push_back({ sid , type });
+        def->decl_constant = sid->id->constant;
+        def->tsids.push_back({ sid, type, sid->withtype });
         list.insert(existing, def);
     }
 

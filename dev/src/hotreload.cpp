@@ -2,48 +2,356 @@
 
 #if VM_JIT_MODE && !defined(_WIN32)
 
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+
 #include "lobster/hotreload.h"
 #include "lobster/tonative.h"
 
 namespace lobster {
 
+void HotReloadMessage(const string &message) {
+    fputs(message.c_str(), stderr);
+    if (message.empty() || message.back() != '\n') fputc('\n', stderr);
+    fflush(stderr);
+}
+
+static sigset_t ReloadSignal() {
+    sigset_t signal;
+    sigemptyset(&signal);
+    sigaddset(&signal, SIGUSR1);
+    return signal;
+}
+
+string BeginHotReload() {
+    // An ignored disposition can survive exec and discard requests even while blocked.
+    struct sigaction action = {};
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, nullptr)) return "hot reload: cannot reset SIGUSR1";
+    auto signal = ReloadSignal();
+    if (pthread_sigmask(SIG_BLOCK, &signal, nullptr)) return "hot reload: cannot block SIGUSR1";
+    HotReloadMessage(cat("hot reload: pid ", getpid()));
+    return {};
+}
+
+static bool TakeReloadSignal() {
+    sigset_t pending;
+    if (sigpending(&pending) || sigismember(&pending, SIGUSR1) != 1) return false;
+    auto signal = ReloadSignal();
+    int received;
+    return sigwait(&signal, &received) == 0;
+}
+
+static void Refuse(const string &cause) {
+    HotReloadMessage(cat("hot reload refused: ", cause, "; restart the program to apply changes"));
+}
+
+struct ReloadProgram {
+    HotReloadInfo info;
+    TCCModule module;
+    const VMMetaData *meta = nullptr;
+    const fun_base_t *vtables = nullptr;
+    const object_dec_t *object_decs = nullptr;
+    LString **constant_strings = nullptr;
+    fun_base_t entry = nullptr;
+
+    string Link(NativeRegistry &nfr, const string &code) {
+        const char *names[] = { "compiled_entry_point", "vtables", "object_decs",
+                                "const_strings", "vmmeta", nullptr };
+        vector<void *> exports;
+        string error;
+        auto start = SecondsSinceStart();
+        module = CompileTCC(code.c_str(), error, nfr.jit_imports.data(), names, exports);
+        if (!module || !error.empty()) return "libtcc JIT error: " + error;
+        LOG_INFO("time to tcc (seconds): ", SecondsSinceStart() - start);
+        entry = (fun_base_t)exports[0];
+        vtables = (fun_base_t *)exports[1];
+        object_decs = (object_dec_t *)exports[2];
+        constant_strings = (LString **)exports[3];
+        meta = (const VMMetaData *)exports[4];
+        if (!meta || meta->code_version != LOBSTER_CODE_FORMAT_VERSION)
+            return "code is from a different version of Lobster";
+        return {};
+    }
+};
+
+template<typename T, typename F>
+static bool SameItems(const VMSpan<T> &a, const VMSpan<T> &b, F equal) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), equal);
+}
+
+static bool SameTypeTable(const ReloadProgram &a, const ReloadProgram &b) {
+    auto &old = a.meta->type_table;
+    auto &next = b.meta->type_table;
+    auto &mask = a.info.code_positions;
+    if (old.size() != next.size() || old.size() != mask.size() || mask != b.info.code_positions)
+        return false;
+    for (size_t i = 0; i < old.size(); i++) {
+        if (!mask[i] && old[i] != next[i]) return false;
+    }
+    return true;
+}
+
+static string ChangedTypes(const ReloadProgram &a, const ReloadProgram &b) {
+    auto &old = a.info;
+    auto &next = b.info;
+    for (size_t i = 0; i < max(old.classes.size(), next.classes.size()); i++) {
+        if (i == old.classes.size()) return cat("type changed: ", next.classes[i].name);
+        if (i == next.classes.size() || old.classes[i].name != next.classes[i].name ||
+            old.classes[i].layout != next.classes[i].layout)
+            return cat("type changed: ", old.classes[i].name);
+    }
+    for (size_t i = 0; i < max(old.enums.size(), next.enums.size()); i++) {
+        if (i == old.enums.size()) return cat("enum changed: ", next.enums[i].name);
+        if (i == next.enums.size() || old.enums[i] != next.enums[i])
+            return cat("enum changed: ", old.enums[i].name);
+    }
+    auto udts_equal = SameItems(a.meta->udts, b.meta->udts, [](auto &u, auto &v) {
+        return string_view(u.name) == v.name && u.idx == v.idx && u.size == v.size &&
+               u.super_idx == v.super_idx && u.typeidx == v.typeidx &&
+               SameItems(u.fields, v.fields, [](auto &f, auto &g) {
+                   return string_view(f.name) == g.name && f.offset == g.offset &&
+                          f.bitoff == g.bitoff && f.bits == g.bits;
+               });
+    });
+    auto enums_equal = SameItems(a.meta->enums, b.meta->enums, [](auto &e, auto &f) {
+        return string_view(e.name) == f.name && e.flags == f.flags &&
+               SameItems(e.vals, f.vals, [](auto &v, auto &w) {
+                   return string_view(v.name) == w.name && v.val == w.val;
+               });
+    });
+    if (old.classes != next.classes || !udts_equal || !enums_equal || !SameTypeTable(a, b))
+        return "the program's set of types changed";
+    return {};
+}
+
+// Functions store code addresses, and typeids store offsets into one compile's type table.
+// With slots, inspect a value. Without slots, inspect the type of a vector element.
+static const char *UnmappedValue(VM &vm, const TypeInfo &type, const void *slots,
+                                 bool check_typeids = true);
+
+static const char *UnmappedField(VM &vm, const TypeInfo &type, const void *slots,
+                                 bool check_typeids = true) {
+    const char *found = nullptr;
+    vm.ForEachField(type, [&](const FieldInfo &f) {
+        if (!found && !f.bits)
+            found = UnmappedValue(vm, vm.GetTypeInfo(f.type),
+                                  slots ? SubSlots(slots, f.slot) : nullptr, check_typeids);
+    });
+    return found;
+}
+
+static const char *UnmappedValue(VM &vm, const TypeInfo &type, const void *slots,
+                                 bool check_typeids) {
+    if (check_typeids && type.IsTypeId()) return "typeid";
+    if (type.t == RTT_FUNCTION && (!slots || LoadSlot(slots, 0).True())) return "function";
+    if (!RTIsStruct(type.t)) return nullptr;
+    if (type.IsFamilyStruct()) {
+        if (slots) return UnmappedField(vm, vm.FamilyDynType(type, slots), slots, check_typeids);
+        auto &root = vm.GetTypeInfo(type.family_root);
+        for (auto offset : span(root.FamilyMembers(), (size_t)root.family_size)) {
+            auto &member = vm.GetTypeInfo(offset);
+            // Keep checking functions across the whole family. Check typeids only in
+            // concrete members that can inhabit the vector element or inline field.
+            bool can_hold_member = false;
+            if (check_typeids && !member.IsAbstractFamilyStruct()) {
+                auto base = &member;
+                while (base != &type && base != &root) base = &vm.GetTypeInfo(base->superclass);
+                can_hold_member = base == &type;
+            }
+            if (auto value = UnmappedField(vm, member, nullptr, can_hold_member)) return value;
+        }
+        return nullptr;
+    }
+    return UnmappedField(vm, type, slots, check_typeids);
+}
+
+struct HotReloadSession {
+    string_view filename;
+    const CompileOptions &options;
+    const size_t global_capacity;
+    vector<ReloadProgram> programs;
+    optional<ReloadProgram> candidate;
+
+    string CheckCode(VM &vm, const ReloadProgram &next) const {
+        auto &old = programs.back();
+        for (auto info : { &old.info, &next.info }) {
+            if (!info->static_kind.empty()) return cat("program uses ", info->static_kind);
+            if (!info->duplicate_types.empty())
+                return cat("duplicate type identity: ", info->duplicate_types.front());
+        }
+        auto ordinal = (size_t)vm.hot_reload_resume;
+        for (size_t i = 0; i < ordinal; i++) {
+            auto &s = old.info.statements[i];
+            if (i >= next.info.statements.size() || !s.signature ||
+                s.signature != next.info.statements[i].signature)
+                return cat("completed statement changed at ", s.file, ":", s.line);
+            auto &vars = next.info.statements[i].variables;
+            if (s.variables.size() != vars.size())
+                return cat("definitions changed at ", s.file, ":", s.line);
+            for (auto [j, v] : enumerate(s.variables)) {
+                auto &w = vars[j];
+                if (v.name != w.name || v.type != w.type || v.width != w.width)
+                    return cat("type or definition changed for variable ", v.name);
+            }
+        }
+        if (ordinal >= next.info.statements.size()) return "the running statement is missing";
+        for (auto info : { &old.info, &next.info }) {
+            auto &stmt = info->statements[ordinal];
+            if (!stmt.promotions.empty())
+                return cat("live promotion of ", stmt.promotions.front());
+        }
+        if (next.meta->specidents.size() > global_capacity) return "not enough global slots";
+        return ChangedTypes(old, next);
+    }
+
+    string CheckState(VM &vm) const {
+        if (vm.workers_started) return "worker threads have started";
+        auto &old = programs.back();
+        for (size_t i = 0; i < (size_t)vm.hot_reload_resume; i++) {
+            for (auto &v : old.info.statements[i].variables) {
+                // A pre-declaration writes no value. Its initializer has its own statement.
+                if (!v.width || v.predeclaration) continue;
+                if (auto value = UnmappedValue(vm, vm.GetVarTypeInfo(v.slot), vm.fvars_ptr + v.slot))
+                    return cat(value, " value in variable ", v.name);
+            }
+        }
+        for (auto allocation : vm.pool.findleaks()) {
+            auto obj = (DynAlloc *)allocation;
+            auto &type = obj->ti(vm);
+            if (type.t == RTT_CLASS) {
+                if (auto value = UnmappedField(vm, type, ((LObject *)obj)->FieldSlots()))
+                    return cat(value, " value in object of type ", vm.StructName(type));
+            }
+            if (type.t == RTT_VECTOR) {
+                auto elem = &vm.GetTypeInfo(type.subt);
+                auto leaf = elem;
+                while (leaf->t == RTT_VECTOR) leaf = &vm.GetTypeInfo(leaf->subt);
+                // Keep the function check through nested vectors. An inner vector's
+                // typeids are checked at its own allocation, not through a reference.
+                if (auto value = UnmappedValue(vm, *leaf, nullptr, leaf == elem))
+                    return cat("live vector of ", value, "s: ", vm.ProperTypeName(type));
+            }
+        }
+        return {};
+    }
+
+    bool Poll(VM &vm) {
+        if (vm.hot_reload_pending) return true;
+        if (!TakeReloadSignal()) return false;
+        if (vm.workers_started) {
+            Refuse("worker threads have started");
+            return false;
+        }
+        ReloadProgram next;
+        auto compile_options = options;
+        compile_options.hot_reload_info = &next.info;
+        // The requested program can fail to compile; never rewrite an editor's index here.
+        compile_options.index_file.clear();
+        string code, error;
+        #ifdef USE_EXCEPTION_HANDLING
+        try {
+        #endif
+            error = Compile(vm.vma.nfr, filename, {}, compile_options, code);
+        #ifdef USE_EXCEPTION_HANDLING
+        } catch (const string &s) {
+            error = s;
+        }
+        #endif
+        if (error.empty()) error = next.Link(vm.vma.nfr, code);
+        if (!error.empty()) {
+            HotReloadMessage(cat("hot reload compile error: ", error));
+            return false;
+        }
+        if (auto cause = CheckCode(vm, next); !cause.empty()) {
+            Refuse(cause);
+            return false;
+        }
+        candidate = std::move(next);
+        vm.hot_reload_pending = true;
+        return true;
+    }
+
+    void Apply(VM &vm) {
+        assert(candidate && vm.hot_reload_left && vm.hot_reload_pending);
+        assert(vm.fvar_def_backup.empty() && vm.fun_id_stack.empty());
+        if (auto cause = CheckState(vm); !cause.empty()) {
+            Refuse(cause);
+            candidate.reset();
+            return;
+        }
+        auto &old = programs.back();
+        auto &next = *candidate;
+        vector<Value> slots(global_capacity, NilVal());
+        for (size_t i = 0; i < (size_t)vm.hot_reload_resume; i++) {
+            auto &vars = old.info.statements[i].variables;
+            auto &new_vars = next.info.statements[i].variables;
+            for (auto [j, v] : enumerate(vars)) {
+                std::copy_n(vm.fvars_ptr + v.slot, v.width, slots.begin() + new_vars[j].slot);
+            }
+        }
+        programs.push_back(std::move(next));
+        candidate.reset();
+        auto &active = programs.back();
+        std::copy(slots.begin(), slots.end(), vm.fvars_ptr);
+        vm.vma.meta = active.meta;
+        vm.typetable = active.meta->type_table.data();
+        vm.vma.native_vtables = active.vtables;
+        vm.vma.object_decs = active.object_decs;
+        vm.vma.constant_strings = active.constant_strings;
+        vm.vma.jit_entry = active.entry;
+        vm.udt_lookup.clear();
+        vm.last = { -1, -1 };
+        HotReloadMessage("hot reload: reloaded");
+    }
+};
+
 pair<string, iint> RunHotReload(NativeRegistry &nfr, string_view fn,
                                 const string &c_codegen, vector<string> &&program_args,
                                 const CompileOptions &copts, const RunOptions &ropts,
                                 string &error) {
-    const char *export_names[] = { "compiled_entry_point", "vtables", "object_decs",
-                                   "const_strings", "vmmeta", nullptr };
-    vector<void *> exports;
-    auto start_time = SecondsSinceStart();
-    auto module = CompileTCC(c_codegen.c_str(), error, nfr.jit_imports.data(), export_names,
-                             exports);
-    pair<string, iint> ret;
-    if (module) {
-        LOG_INFO("time to tcc (seconds): ", SecondsSinceStart() - start_time);
-        if (!ropts.compile_only) {
-            auto meta = (const VMMetaData *)exports[4];
-            if (!meta || meta->code_version != LOBSTER_CODE_FORMAT_VERSION)
-                THROW_OR_ABORT("code is from a different version of Lobster");
-            auto args = VMArgs {
-                nfr, string(fn), meta, std::move(program_args),
-                (fun_base_t *)exports[1], (object_dec_t *)exports[2],
-                (LString **)exports[3], (fun_base_t)exports[0], ropts.dump_leaks,
-                copts.runtime_checks, ropts.stack_trace_python_ordering, copts.jit_options, 1024
-            };
-            VMAllocator vma(std::move(args));
-            vma.vm->EvalProgram();
-            ret = vma.vm->evalret;
+    ReloadProgram program;
+    program.info = std::move(*copts.hot_reload_info);
+    error = program.Link(nfr, c_codegen);
+    if (!error.empty() || ropts.compile_only) return {};
+    auto args = VMArgs {
+        nfr, string(fn), program.meta, std::move(program_args), program.vtables,
+        program.object_decs, program.constant_strings, program.entry, ropts.dump_leaks,
+        copts.runtime_checks, ropts.stack_trace_python_ordering, copts.jit_options, 1024
+    };
+    // The VM goes away before its modules do, because objects may hold old JIT strings.
+    HotReloadSession session { fn, copts, args.meta->specidents.size() + args.spare_globals,
+                               {}, {} };
+    session.programs.push_back(std::move(program));
+    VMAllocator vma(std::move(args));
+    auto &vm = *vma.vm;
+    vm.hot_reload_session = &session;
+    vm.hot_reload_hook = [](VM &v) { return v.hot_reload_session->Poll(v); };
+    #ifdef USE_EXCEPTION_HANDLING
+    try {
+    #endif
+        for (;;) {
+            vm.EvalProgram();
+            if (!vm.hot_reload_left) break;
+            session.Apply(vm);
+            vm.hot_reload_left = vm.hot_reload_pending = false;
         }
+    #ifdef USE_EXCEPTION_HANDLING
+    } catch (const string &s) {
+        error = s;
+        return {};
     }
-    if (!module || !error.empty()) {
-        FILE *f = fopen((MainDir() + "compiled_lobster_jit_debug.c").c_str(), "w");
-        if (f) {
-            fputs(c_codegen.c_str(), f);
-            fclose(f);
-        }
-        error = "libtcc JIT error: " + string(fn) + ":\n" + error;
+    #endif
+    // EndEval checked the current module's constants. Check those still in old modules too.
+    auto current = vm.vma.constant_strings;
+    for (size_t i = 0; i + 1 < session.programs.size(); i++) {
+        vm.vma.constant_strings = session.programs[i].constant_strings;
+        vm.CheckStringConstants();
     }
-    return ret;
+    vm.vma.constant_strings = current;
+    return vm.evalret;
 }
 
 }  // namespace lobster

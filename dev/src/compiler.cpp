@@ -22,6 +22,7 @@
 #include "lobster/lex.h"
 #include "lobster/idents.h"
 #include "lobster/node.h"
+#include "lobster/hotreload_info.h"
 
 #include "lobster/parser.h"
 #include "lobster/declcheck.h"
@@ -326,12 +327,17 @@ string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
     }
     vector<pair<string, string>> filenames;
     Lex lex(fn, filenames, nfr.namespaces, stringsource, opts.max_errors);
+    lex.warnings_to_stderr = opts.hot_reload;
     SymbolTable st(lex);
     Parser parser(nfr, lex, st);
     parser.Parse();
     // Each pass recovers from its errors and collects them (see Lex::Report), and assumes
     // the ones before it had none.
     if (lex.num_errors) return lex.errors;
+    if (opts.hot_reload_info) {
+        auto error = HotReloadInfoBuilder{ *opts.hot_reload_info }.RecordParsed(st, filenames);
+        if (!error.empty()) return error;
+    }
     DeclChecker dc(st, nfr);
     dc.Check();
     if (opts.query) {
@@ -361,6 +367,12 @@ string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
     auto src_hash = lex.HashAll();
     CodeGen cg(parser, st, opts, src_hash, c_codegen);
     if (lex.num_errors) return lex.errors;
+    if (opts.hot_reload_info) {
+        auto sf = AssertIs<Call>(parser.root)->sf;
+        if (!HotReloadInfoBuilder{ *opts.hot_reload_info }.RecordGenerated(
+                st, cg, *sf->sbody, tc.hot_reload_promotions))
+            return "hot reload cannot match parsed and generated top-level statements";
+    }
     if (owns_borrows) {
         for (auto &[idx, nf] : cg.natives_used) {
             if (nf->name == "reference_count")

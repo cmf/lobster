@@ -72,7 +72,14 @@ int main(int argc, char* argv[]) {
     #endif
     // Ends the run with the error `s`: compile errors (or the answer to a query, see Compile)
     // are returned, everything else (the runtime, the command line) still throws.
+    #if VM_JIT_MODE && !defined(_WIN32)
+        bool hot_reload_active = false;
+    #endif
     auto fail = [&](const string &s) {
+        #if VM_JIT_MODE && !defined(_WIN32)
+            if (hot_reload_active) HotReloadMessage(s);
+            else
+        #endif
         LOG_ERROR(s);
         #if LOBSTER_ENGINE
             if (from_bundle) SDLMessageBox(string_view_nt("Lobster"), s);
@@ -260,6 +267,16 @@ int main(int argc, char* argv[]) {
                                 "--mir, --cpp, --pak, --rpak or --rcstats");
             #endif
         }
+
+        #if VM_JIT_MODE && !defined(_WIN32)
+            HotReloadInfo reload_info;
+            if (opts.hot_reload) {
+                hot_reload_active = true;
+                auto error = BeginHotReload();
+                if (!error.empty()) return fail(error);
+                opts.hot_reload_info = &reload_info;
+            }
+        #endif
 
         unit_test_all();
 

@@ -20,6 +20,21 @@ namespace lobster {
 struct TypeCheckLval : virtual TypeCheckLocations {
     TypeCheckLval() {}
 
+    // Keep the usual borrow and alias checking. Once it is complete, make the globals it
+    // left borrowing take their own reference, so each can be kept independently on reload.
+    bool OwnTopLevelBorrows(SubFunction &sf) {
+        bool changed = false;
+        for (auto &local : sf.locals) {
+            auto sid = local.sid;
+            if (sid->id->scopelevel != 1 || sid->lt != LT_BORROW) continue;
+            assert(sid->spec_define);
+            sid->lt = LT_KEEP;
+            MakeLifetime(sid->spec_define->child, LT_KEEP, 1, 0);
+            changed = true;
+        }
+        return changed;
+    }
+
     Node *Check(Define &node, size_t /*reqret*/, TypeRef /*parent_bound*/) {
         for (auto &p : node.tsids) {
             UpdateCurrentSid(p.sid);

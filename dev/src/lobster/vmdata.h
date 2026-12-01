@@ -1120,6 +1120,7 @@ struct VMArgs {
     int runtime_checks = RUNTIME_ASSERT;
     bool stack_trace_python_ordering = false;
     JitOptions jit_options;
+    size_t spare_globals = 0;
 };
 
 struct Line {
@@ -1245,6 +1246,12 @@ public:
     span<const VMUDT *const> LookupUDTs(string_view name);
 
     EngineShutdownFunctionPtr engine_shutdown = nullptr;
+
+    bool (*hot_reload_hook)(VM &) = nullptr;
+    bool hot_reload_pending = false;
+    bool hot_reload_left = false;
+    // The ordinal of the next top-level statement to run.
+    int hot_reload_resume = 0;
 
     // Keep globals inline so AOT C++ accesses use vm + constant, without a buffer-pointer
     // load. This measured about a 1.4% speedup in tests/bench/all.lobster, with potentially
@@ -1446,6 +1453,7 @@ public:
 // This is like a smart-pointer for VM above that dynamically allocates the size of "vars".
 struct VMAllocator {
     VM *vm = nullptr;
+    size_t global_capacity;
     VMAllocator(VMArgs &&args);
     ~VMAllocator();
 };

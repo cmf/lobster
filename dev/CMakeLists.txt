@@ -60,6 +60,7 @@ else()
     src/lobster/codegen_constructors.h
     src/lobster/compiler.h
     src/lobster/geom.h
+    src/lobster/hotreload.h
     src/lobster/idents.h
     src/lobster/lex.h
     src/lobster/natreg.h
@@ -100,6 +101,7 @@ else()
     src/builtins.cpp
     src/compiler.cpp
     src/file.cpp
+    src/hotreload.cpp
     src/tcp.cpp
     src/lobsterreader.cpp
     src/main.cpp

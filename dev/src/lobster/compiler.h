@@ -56,6 +56,8 @@ struct CompileOptions {
     bool warn_unused = false;
     // Where to write the program's definitions and their uses, see --index.
     string index_file;
+    // Emit a resumable top-level body for a libtcc session.
+    bool hot_reload = false;
 };
 
 // Compiles the source in `stringsource`, or the file `fn` when none is given (a view of

@@ -4,6 +4,7 @@ import std
 // Misc tests for builtin functions.
 
 run_test("builtins"):
+    assert not hot_reload()
     do():
         class Nest:
             a:[Nest]

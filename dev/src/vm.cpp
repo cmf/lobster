@@ -72,6 +72,8 @@ VM::VM(VMArgs &&vmargs)
 
     typetable = vma.meta->type_table.data();
     fvars_ptr = fvars;
+    // Hot reload globals do not go through BackupVar, which normally clears the sentinel.
+    if (vma.spare_globals) fvars[0] = NilVal();
     assert(vma.native_vtables);
 
     #if LOBSTER_FRAME_PROFILER
@@ -102,9 +104,10 @@ VM::~VM() {
     #endif
 }
 
-VMAllocator::VMAllocator(VMArgs &&args) {
+VMAllocator::VMAllocator(VMArgs &&args)
+    : global_capacity(args.meta->specidents.size() + args.spare_globals) {
     // Allocate enough memory to fit the "fvars" array inline.
-    auto size = sizeof(VM) + sizeof(Value) * args.meta->specidents.size();
+    auto size = sizeof(VM) + sizeof(Value) * global_capacity;
     auto mem = malloc(size);
     assert(mem);
     memset(mem, 0, size);  // FIXME: this shouldn't be necessary.
@@ -1257,6 +1260,19 @@ void CRtIDXErrS(VM *vm, iint i, iint n) { vm->IDXErrS(i, n); }
 
 #if VM_JIT_MODE
 
+int CRtHotReloadShouldRun(VM *vm, int ordinal) {
+    return ordinal >= vm->hot_reload_resume;
+}
+int CRtHotReloadComplete(VM *vm, int ordinal) {
+    if (vm->hot_reload_pending) {
+        vm->hot_reload_left = true;
+        return 1;
+    }
+    vm->hot_reload_resume = ordinal + 1;
+    return 0;
+}
+int CRtHotReloadLeft(VM *vm) { return vm->hot_reload_left; }
+
 #if LOBSTER_ENGINE
 extern "C" iint GLFrame(VM &vm);
 #endif
@@ -1279,6 +1295,9 @@ const void *vm_ops_jit_table[] = {
     "RtExitFun", (void *)&CRtExitFun,
     "RtExitRef", (void *)&CRtExitRef,
     "RtExitVoid", (void *)&CRtExitVoid,
+    "RtHotReloadShouldRun", (void *)&CRtHotReloadShouldRun,
+    "RtHotReloadComplete", (void *)&CRtHotReloadComplete,
+    "RtHotReloadLeft", (void *)&CRtHotReloadLeft,
     "RtAbort", (void *)&CRtAbort,
     "RtIDiv", (void *)&CRtIDiv,
     "RtIMod", (void *)&CRtIMod,

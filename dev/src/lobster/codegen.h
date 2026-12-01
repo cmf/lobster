@@ -133,6 +133,11 @@ struct CodeGen final : CodeGenBuiltin, CodeGenTypeTable, CodeGenOps, CodeGenRefC
                 sid->sidx = sidx;
                 auto ns = ValWidth(sid->type);
                 sidx += ns;
+                if (opts.hot_reload) {
+                    auto global = sid->id->scopelevel == 1;
+                    hot_reload_globals.resize(sidx, global);
+                    if (global) sid->used_as_freevar = true;
+                }
                 for (int i = 0; i < ns; i++) {
                     sids.push_back(SpecIdentInfo{ sid->id->idx, tti, sid->used_as_freevar, sid->idx });
                     var_types.push_back(SlotType(sid->type, i));
@@ -161,6 +166,11 @@ struct CodeGen final : CodeGenBuiltin, CodeGenTypeTable, CodeGenOps, CodeGenRefC
         }
 
         Prologue(c_codegen);
+        if (opts.hot_reload) {
+            c_codegen += "int RtHotReloadShouldRun(VMRef, int);\n"
+                         "int RtHotReloadComplete(VMRef, int);\n"
+                         "int RtHotReloadLeft(VMRef);\n\n";
+        }
         auto natives_decl_offset = c_codegen.size();
 
         // Start of the actual generated code.
@@ -189,7 +199,7 @@ struct CodeGen final : CodeGenBuiltin, CodeGenTypeTable, CodeGenOps, CodeGenRefC
         }
         var_to_local.resize(sids.size(), -1);
         for (auto sf : sf_used) {
-            GenScope(*sf);
+            GenScope(*sf, opts.hot_reload && sf->parent == st.toplevel->parent);
             DefineFunction(c_codegen, true);
         }
 
@@ -206,6 +216,7 @@ struct CodeGen final : CodeGenBuiltin, CodeGenTypeTable, CodeGenOps, CodeGenRefC
                    GetTypeTableOffset(type), ");\n");
         } else {
             TrackUseDef(0, 0);
+            if (opts.hot_reload) append(cb, "    if (RtHotReloadLeft(vm)) return;\n");
             append(cb, "    RtExitVoid(vm);\n");
         }
         DefineFunction(c_codegen, false);

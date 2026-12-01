@@ -305,6 +305,8 @@ static void WarnUnused(Parser &parser, SymbolTable &st) {
 string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
                const CompileOptions &opts, string &c_codegen,
                string *parsedump, string *pakfile) {
+    if (opts.hot_reload && (!opts.jit_mode || opts.jit_options.mir || opts.return_value || pakfile))
+        return "hot reload requires libtcc JIT execution of a source file";
     #ifdef NDEBUG
         SlabAlloc slaballoc;
         if (g_current_slaballoc) return "nested slab allocator use";
@@ -352,12 +354,19 @@ string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
     if (opts.warn_unused) WarnUnused(parser, st);
     // Optimizer is not optional, must always run, since TypeChecker and CodeGen
     // rely on it culling const if-thens and other things.
+    auto owns_borrows = opts.hot_reload && tc.OwnTopLevelBorrows(*AssertIs<Call>(parser.root)->sf);
     Optimizer opt(st, tc, opts.runtime_checks);
     SpecializationStats(st, filenames);
     if (parsedump) *parsedump = parser.DumpAll(true);
     auto src_hash = lex.HashAll();
     CodeGen cg(parser, st, opts, src_hash, c_codegen);
     if (lex.num_errors) return lex.errors;
+    if (owns_borrows) {
+        for (auto &[idx, nf] : cg.natives_used) {
+            if (nf->name == "reference_count")
+                return "--hot-reload cannot preserve reference_count() with top-level borrows";
+        }
+    }
     if (pakfile) {
         auto err = BuildPakFile(*pakfile, parser.pakfiles, src_hash,
                                 opts.code_pak ? c_codegen : string());
@@ -601,6 +610,11 @@ BUILTIN(compile_run_c_code, "code,input", "SS", "S?S?",
     " buffer in-place as a way to return data.")
 (VM &vm, LString **result, LString *code, LString *input) {
     return CompileRunCCode(vm, result, code, input);
+}
+
+BUILTIN(hot_reload, "", "", "B", "checks for a pending hot reload")
+(VM &vm) {
+    return vm.hot_reload_hook && vm.hot_reload_hook(vm);
 }
 
 void RegisterCoreLanguageBuiltins(NativeRegistry &nfr) {

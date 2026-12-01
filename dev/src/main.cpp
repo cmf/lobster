@@ -16,6 +16,9 @@
 
 #include "lobster/compiler.h"
 #include "lobster/tonative.h"
+#if VM_JIT_MODE && !defined(_WIN32)
+    #include "lobster/hotreload.h"
+#endif
 
 #if LOBSTER_ENGINE
     // FIXME: This makes SDL not modular, but without it it will miss the SDLMain indirection.
@@ -135,6 +138,7 @@ int main(int argc, char* argv[]) {
             "--mir [N]               JIT with MIR instead of libtcc, optionally at\n"
             "                        optimization level N (0..3, default 2).\n"
             "--c-out                 Output the C the JIT backend would compile, don't run.\n"
+            "--hot-reload            Run a source file in a hot reload session (POSIX libtcc).\n"
             "--no-crash-dialog       Exit silently on a crash rather than popping up a dialog.\n"
             "--wait                  Wait for input before exiting.\n"
             "--query QUERY_ARGS      Queries about definitions in the program being compiled.\n"
@@ -195,6 +199,7 @@ int main(int argc, char* argv[]) {
                         opts.jit_options.optimize_level = parse_int<int>(string_view(argv[++arg]));
                 }
                 else if (a == "--c-out") { c_out = true; }
+                else if (a == "--hot-reload") { opts.hot_reload = true; }
                 else if (a == "--rcstats") { opts.rcstats = true; g_rcstats_enabled = true; }
                 else if (a == "--no-crash-dialog") { /* Handled before main arg parsing. */ }
                 else if (a == "--import") {
@@ -245,6 +250,16 @@ int main(int argc, char* argv[]) {
             }
         }
         for (; arg < argc; arg++) { program_args.push_back(argv[arg]); }
+
+        if (opts.hot_reload) {
+            #if !VM_JIT_MODE || defined(_WIN32)
+                return fail("--hot-reload requires a POSIX libtcc JIT build");
+            #else
+                if (fn.empty() || !opts.jit_mode || opts.jit_options.mir || lpak || opts.rcstats)
+                    return fail("--hot-reload requires a source file and cannot be used with "
+                                "--mir, --cpp, --pak, --rpak or --rcstats");
+            #endif
+        }
 
         unit_test_all();
 
@@ -326,8 +341,13 @@ int main(int argc, char* argv[]) {
         }
         if (opts.jit_mode) {
             string error;
-            auto ret = RunJIT(nfr, fn, c_codegen, std::move(program_args), opts,
-                              ropts, error);
+            auto ret =
+                #if VM_JIT_MODE && !defined(_WIN32)
+                    opts.hot_reload && !ropts.object_name
+                    ? RunHotReload(nfr, fn, c_codegen, std::move(program_args), opts, ropts, error)
+                    :
+                #endif
+                    RunJIT(nfr, fn, c_codegen, std::move(program_args), opts, ropts, error);
             if (!error.empty())
                 THROW_OR_ABORT(error);
             if (opts.rcstats) LOG_PROGRAM(RcStatsReport(80));

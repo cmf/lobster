@@ -42,6 +42,10 @@ struct CodeGenFunctions : virtual CodeGenBase {
     vector<int> f_args;
     vector<int> f_defs;
     vector<int> ownedvars;
+    vector<bool> hot_reload_globals;
+    bool HotReloadGlobal(int slot) const {
+        return !hot_reload_globals.empty() && hot_reload_globals[slot];
+    }
     bool has_profile = false;
 
     CodeGenFunctions() {}
@@ -238,6 +242,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
             // for most locals, this just saves an nil, only in recursive cases it has an
             // actual value.
             auto varidx = f_defs[i];
+            if (HotReloadGlobal(varidx)) continue;
             if (sids[varidx].used_as_freevar) {
                 append(fb, "    BackupVar(vm, ", varidx, ");\n");
             } else {
@@ -283,7 +288,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
         // The locals that live in a global get their old value back, see BackupVar above.
         for (int i = (int)f_defs.size() - 1; i >= 0; i--) {
             auto varidx = f_defs[i];
-            if (sids[varidx].used_as_freevar) {
+            if (sids[varidx].used_as_freevar && !HotReloadGlobal(varidx)) {
                 append(fb, "    RestoreBackup(vm, ", varidx, ");\n");
             }
         }
@@ -387,7 +392,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
         return nullptr;
     }
 
-    void GenScope(SubFunction &sf) {
+    void GenScope(SubFunction &sf, bool hot_reload_body) {
         cursf = &sf;
         if (!sf.typechecked) {
             auto s = DumpNode(*sf.sbody, 0, false);
@@ -454,10 +459,14 @@ struct CodeGenFunctions : virtual CodeGenBase {
             EmitProfile(str);
         }
 
-        for (auto c : sf.sbody->children) {
-            GenStatDebug(c);
-            Gen(c, 0);
-            assert(!tstack_size);
+        if (hot_reload_body) {
+            GenHotReloadBody(sf);
+        } else {
+            for (auto c : sf.sbody->children) {
+                GenStatDebug(c);
+                Gen(c, 0);
+                assert(!tstack_size);
+            }
         }
 
         assert(temptypestack.empty());
@@ -466,6 +475,54 @@ struct CodeGenFunctions : virtual CodeGenBase {
         assert(inline_blocks.empty());
         assert(!tstack_size);
         cursf = nullptr;
+    }
+
+    void GenHotReloadBody(const SubFunction &sf) {
+        int ordinal = 0;
+        auto leave = Label();
+        for (auto c : sf.sbody->children) {
+            auto last = c == sf.sbody->children.back();
+            auto stmt = c;
+            if (last) {
+                auto ret = AssertIs<Return>(c);
+                assert(ret->sf == &sf);
+                stmt = ret->child;
+            }
+            auto def = Is<Define>(stmt);
+            if (Is<EnumRef>(stmt) || Is<GUDTRef>(stmt) || Is<UDTRef>(stmt) || Is<FunRef>(stmt) ||
+                (def && def->tsids.size() == 1 && def->tsids[0].sid->constprop)) {
+                GenStatDebug(c);
+                continue;
+            }
+            auto next = Label();
+            append(cb, "    if (!RtHotReloadShouldRun(vm, ", ordinal, ")) goto block", next,
+                   ";\n");
+            GenStatDebug(c);
+            if (!Is<DefaultVal>(stmt)) Gen(stmt, 0);
+            assert(!tstack_size);
+            Flush();
+            append(cb, "    if (!RtHotReloadComplete(vm, ", ordinal++, ")) goto block", next,
+                   ";\n");
+            // Only a definition directly in this statement can add globals. Other locals,
+            // including locals from inlined calls, go away on the leave path below.
+            if (def) {
+                for (auto &p : def->tsids) {
+                    if (p.sid->constprop) continue;
+                    for (int i = 0; i < ValWidth(p.sid->type); i++) {
+                        auto slot = p.sid->Idx() + i;
+                        if (!HotReloadGlobal(slot)) continue;
+                        if (ShouldDec({ var_types[slot], p.sid->lt }))
+                            append(cb, "    DecOwned(vm, ", slot, ");\n");
+                        SetNil(cb, Global(slot));
+                    }
+                }
+            }
+            append(cb, "    goto block", leave, ";\n");
+            EmitLabelDef(next);
+        }
+        EmitReturn(RET_LOCAL, {}, -1, 0);
+        EmitLabelDef(leave);
+        EmitReturn(RET_LOCAL, {}, -1, 0, true);
     }
 
     void Generate(const Block &node, size_t retval) {
@@ -516,7 +573,8 @@ struct CodeGenFunctions : virtual CodeGenBase {
     // parent_idx, whose frame then sends them out thru its own channel, see GenUnwind. RET_ANY
     // passes such a return on to the caller, which has nothing to copy. `rets` says what the
     // values are, for the function they return from.
-    void EmitReturn(ReturnKind kind, const Types &rets, int parent_idx, int useslots) {
+    void EmitReturn(ReturnKind kind, const Types &rets, int parent_idx, int useslots,
+                    bool preserve_globals = false) {
         auto nretslots = (int)rets.size();
         TrackUseDef(useslots, 0);
         // FIXME: emit epilogue stuff only once at end of function.
@@ -541,6 +599,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
             if (f_ret_types.size() == 1) SetNil(cb, RetVar());
         }
         for (auto varidx : ownedvars) {
+            if (preserve_globals && HotReloadGlobal(varidx)) continue;
             auto is_arg = find(f_args.begin(), f_args.end(), varidx) != f_args.end();
             rc_tag = is_arg ? "scope-exit:arg" : "scope-exit:local";
             rc_extra = IdName(varidx, var_types[varidx]);

@@ -17,7 +17,17 @@
 
 #include "lobster/natreg.h"
 
+struct TCCState;
+
 namespace lobster {
+
+struct TCCModuleDeleter {
+    void operator()(TCCState *state) const;
+};
+using TCCModule = unique_ptr<TCCState, TCCModuleDeleter>;
+
+extern TCCModule CompileTCC(const char *source, string &error, const void **imports,
+                            const char **export_names, vector<void *> &exports);
 
 extern bool RunTCC(const char *source,
                    const char *object_name /* save instead of run if non-null */,

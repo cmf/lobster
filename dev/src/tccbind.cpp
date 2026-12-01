@@ -7,18 +7,12 @@
 
 namespace lobster {
 
-bool RunTCC(const char *source,
-            const char *object_name,
-            string &error,
-            const void **imports,
-            const char **export_names,
-            const JitOptions &jit_options,
-            function<bool (void **)> runf) {
-    (void)jit_options;  // libtcc has no optimization levels to select.
-    // Wrap this thing in a unique pointer since the compiled code may
-    // throw an exception still.
-    auto deleter = [&](TCCState *p) { tcc_delete(p); };
-    unique_ptr<TCCState, decltype(deleter)> state(tcc_new(), deleter);
+void TCCModuleDeleter::operator()(TCCState *state) const { tcc_delete(state); }
+
+static TCCModule BuildTCC(const char *source, const char *object_name, string &error,
+                          const void **imports, const char **export_names,
+                          vector<void *> &exports) {
+    TCCModule state(tcc_new());
     tcc_set_output_type(state.get(), object_name ? TCC_OUTPUT_OBJ : TCC_OUTPUT_MEMORY);
     tcc_set_error_func(state.get(), &error, [](void *err, const char *msg) {
         // No way to disable warnings individually, so filter them here :)
@@ -51,7 +45,7 @@ bool RunTCC(const char *source,
             "    mov     %rcx,%rsp                                       \n"
             "    mov     (%rax),%rcx     /* restore ecx */               \n"
             "    jmp     *8(%rax)                                        \n";
-        if (tcc_compile_string(state.get(), chkstk_src) < 0) return false;
+        if (tcc_compile_string(state.get(), chkstk_src) < 0) return {};
         tcc_set_options(state.get(), "-xc");
     #endif
     tcc_add_symbol(state.get(), "memmove", (const void *)memmove);
@@ -61,17 +55,34 @@ bool RunTCC(const char *source,
         auto fun = *imports++;
         tcc_add_symbol(state.get(), name, fun);
     }
-    if (tcc_compile_string(state.get(), source) < 0) return false;
+    if (tcc_compile_string(state.get(), source) < 0) return {};
     if (object_name) {
-        return tcc_output_file(state.get(), object_name) == 0;
+        if (tcc_output_file(state.get(), object_name) != 0) return {};
     } else {
-        if (tcc_relocate(state.get()) < 0) return false;
-        vector<void *> exports;
+        if (tcc_relocate(state.get()) < 0) return {};
         while (*export_names) {
             exports.push_back(tcc_get_symbol(state.get(), *export_names++));
         }
-        return runf(exports.data());
     }
+    return state;
+}
+
+TCCModule CompileTCC(const char *source, string &error, const void **imports,
+                     const char **export_names, vector<void *> &exports) {
+    return BuildTCC(source, nullptr, error, imports, export_names, exports);
+}
+
+bool RunTCC(const char *source,
+            const char *object_name,
+            string &error,
+            const void **imports,
+            const char **export_names,
+            const JitOptions &jit_options,
+            function<bool (void **)> runf) {
+    (void)jit_options;  // libtcc has no optimization levels to select.
+    vector<void *> exports;
+    auto state = BuildTCC(source, object_name, error, imports, export_names, exports);
+    return state && (object_name || runf(exports.data()));
 }
 
 }

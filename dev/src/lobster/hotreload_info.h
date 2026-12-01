@@ -207,21 +207,25 @@ struct HotReloadInfoBuilder {
         return true;
     }
 
-    string RecordParsed(const SymbolTable &st, const vector<pair<string, string>> &files) {
+    string RecordParsed(const SymbolTable &st, const Lex &lex,
+                        const vector<optional<size_t>> &starts) {
         info = {};
-        for (auto &[name, path] : files) {
+        for (auto [i, file] : enumerate(lex.filenames)) {
+            auto &[name, path] = file;
             std::error_code error;
             auto absolute = std::filesystem::absolute(path.empty() ? name : path, error);
             if (error) return cat("hot reload cannot identify source file ", name);
             info.files.push_back(absolute.string());
+            if (!lex.source_files) info.sources.emplace(name, pair(path, lex.allsources[i]));
         }
         auto &body = *st.toplevel->overload->gbody;
-        for (auto c : body.children) {
+        for (auto [i, c] : enumerate(body.children)) {
             auto stmt = HotReloadStatement(c, c == body.children.back());
             string signature;
             auto valid = Signature(*stmt, signature);
+            auto start = i < starts.size() ? starts[i] : std::nullopt;
             info.statements.push_back({ valid ? optional<string>(std::move(signature)) : std::nullopt,
-                                        File(stmt->line), stmt->line.line, {}, {} });
+                                        File(stmt->line), stmt->line.line, start, {}, {} });
         }
         for (auto f : st.functiontable) {
             for (auto ov : f->overloads) {

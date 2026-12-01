@@ -15,6 +15,7 @@ struct HotReloadInfo {
         optional<string> signature;
         string file;
         int line;
+        optional<size_t> main_start;
         vector<Variable> variables;
         vector<string> promotions;
     };
@@ -45,6 +46,7 @@ struct HotReloadInfo {
         bool operator==(const Enumeration &) const = default;
     };
     vector<string> files;
+    SourceFiles sources;
     vector<Statement> statements;
     vector<Class> classes;
     vector<Enumeration> enums;

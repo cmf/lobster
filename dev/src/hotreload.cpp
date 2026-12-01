@@ -59,6 +59,7 @@ struct ReloadRequests {
     bool waiting = getenv(waiting_env) != nullptr;
     bool requested = getenv(requested_env) != nullptr;
     string line = getenv(line_env) ? getenv(line_env) : "";
+    optional<string> evaluation;
     int input = STDIN_FILENO;
     const bool terminal_input = isatty(STDIN_FILENO);
 
@@ -83,6 +84,7 @@ struct ReloadRequests {
 
     void Collect(int timeout, bool collect_signal) {
         if (collect_signal && TakeReloadSignal()) requested = true;
+        if (evaluation) return;
         for (;;) {
             pollfd fd { input, POLLIN, 0 };
             if (poll(&fd, 1, requested ? 0 : timeout) <= 0) return;
@@ -101,14 +103,17 @@ struct ReloadRequests {
                 return;
             }
             if (c == '\n') {
-                if (line == reload) requested = true;
-                auto replace = line == restart;
-                line.clear();
-                if (replace) Restart(waiting);
-            } else if (line != "#") {
+                auto complete = std::exchange(line, {});
+                if (complete == reload) requested = true;
+                else if (complete == restart) Restart(waiting);
+                else if (!waiting) {
+                    evaluation = std::move(complete);
+                    return;
+                }
+            } else if (line != "#" || !waiting) {
                 line += c;
-                // Ignore non-command lines until the next newline. Keep carry-over bounded.
-                if (!reload.starts_with(line) && !restart.starts_with(line)) line = "#";
+                if (waiting && !reload.starts_with(line) && !restart.starts_with(line))
+                    line = "#";
             }
         }
     }
@@ -132,14 +137,27 @@ struct ReloadProgram {
     const object_dec_t *object_decs = nullptr;
     LString **constant_strings = nullptr;
     fun_base_t entry = nullptr;
+    optional<size_t> evaluation;
+
+    // The inserted statement is not part of the program's own statement sequence.
+    size_t CodeOrdinal(size_t ordinal) const {
+        return ordinal + (evaluation && ordinal >= *evaluation);
+    }
+    size_t ProgramOrdinal(size_t ordinal) const {
+        return ordinal - (evaluation && ordinal > *evaluation);
+    }
+    size_t StatementCount() const { return info.statements.size() - evaluation.has_value(); }
+    const HotReloadInfo::Statement &Statement(size_t ordinal) const {
+        return info.statements[CodeOrdinal(ordinal)];
+    }
 
     string CompileCode(NativeRegistry &nfr, string_view filename, CompileOptions options,
-                       string &code, string *dump = nullptr) {
+                       string &code, string *dump = nullptr, string_view source = {}) {
         options.hot_reload_info = &info;
         #ifdef USE_EXCEPTION_HANDLING
         try {
         #endif
-            return Compile(nfr, filename, {}, options, code, dump);
+            return Compile(nfr, filename, source, options, code, dump);
         #ifdef USE_EXCEPTION_HANDLING
         } catch (const string &s) {
             return s;
@@ -265,21 +283,26 @@ struct HotReloadSession {
     ReloadRequests &requests;
     vector<ReloadProgram> programs;
     optional<ReloadProgram> candidate;
+    size_t active = 0, plain = 0;
+    bool evaluating = false;
+
+    size_t Resume(const VM &vm) const {
+        return programs[active].ProgramOrdinal(vm.hot_reload_resume);
+    }
 
     string CheckCode(VM &vm, const ReloadProgram &next) const {
-        auto &old = programs.back();
+        auto &old = programs[active];
         for (auto info : { &old.info, &next.info }) {
             if (!info->static_kind.empty()) return cat("program uses ", info->static_kind);
             if (!info->duplicate_types.empty())
                 return cat("duplicate type identity: ", info->duplicate_types.front());
         }
-        auto ordinal = (size_t)vm.hot_reload_resume;
+        auto ordinal = Resume(vm);
         for (size_t i = 0; i < ordinal; i++) {
-            auto &s = old.info.statements[i];
-            if (i >= next.info.statements.size() || !s.signature ||
-                s.signature != next.info.statements[i].signature)
+            auto &s = old.Statement(i);
+            if (i >= next.StatementCount() || !s.signature || s.signature != next.Statement(i).signature)
                 return cat("completed statement changed at ", s.file, ":", s.line);
-            auto &vars = next.info.statements[i].variables;
+            auto &vars = next.Statement(i).variables;
             if (s.variables.size() != vars.size())
                 return cat("definitions changed at ", s.file, ":", s.line);
             for (auto [j, v] : enumerate(s.variables)) {
@@ -288,11 +311,14 @@ struct HotReloadSession {
                     return cat("type or definition changed for variable ", v.name);
             }
         }
-        if (ordinal >= next.info.statements.size()) return "the running statement is missing";
-        for (auto info : { &old.info, &next.info }) {
-            auto &stmt = info->statements[ordinal];
-            if (!stmt.promotions.empty())
-                return cat("live promotion of ", stmt.promotions.front());
+        if (ordinal >= next.StatementCount()) return "the running statement is missing";
+        for (auto stmt : { &old.Statement(ordinal), &next.Statement(ordinal) }) {
+            if (!stmt->promotions.empty())
+                return cat("live promotion of ", stmt->promotions.front());
+        }
+        if (next.evaluation) {
+            auto &promotions = next.info.statements[*next.evaluation].promotions;
+            if (!promotions.empty()) return cat("live promotion of ", promotions.front());
         }
         if (next.meta->specidents.size() > global_capacity) return "not enough global slots";
         return ChangedTypes(old, next);
@@ -300,9 +326,9 @@ struct HotReloadSession {
 
     string CheckState(VM &vm) const {
         if (vm.workers_started) return "worker threads have started";
-        auto &old = programs.back();
-        for (size_t i = 0; i < (size_t)vm.hot_reload_resume; i++) {
-            for (auto &v : old.info.statements[i].variables) {
+        auto &old = programs[active];
+        for (size_t i = 0; i < Resume(vm); i++) {
+            for (auto &v : old.Statement(i).variables) {
                 // A pre-declaration writes no value. Its initializer has its own statement.
                 if (!v.width || v.predeclaration) continue;
                 if (auto value = UnmappedValue(vm, vm.GetVarTypeInfo(v.slot), vm.fvars_ptr + v.slot))
@@ -329,10 +355,51 @@ struct HotReloadSession {
         return {};
     }
 
+    string CompileEvaluation(VM &vm, string_view line, ReloadProgram &next,
+                             CompileOptions opts, string &code) {
+        auto &base = programs[plain];
+        auto ordinal = Resume(vm);
+        auto start = base.Statement(ordinal).main_start;
+        if (!start) return "the running statement does not start in the main file";
+        if (line.find('\0') != string_view::npos) return "a line cannot contain a NUL byte";
+        auto first = line.find_first_not_of(" \t\r");
+        if (first == string_view::npos) return "nothing to evaluate";
+        line.remove_prefix(first);
+        opts.hot_reload_sources = &base.info.sources;
+        opts.hot_reload_eval_start = *start;
+        auto &source = *base.info.sources.find(filename)->second.second;
+        auto compile = [&](const string &inserted, size_t comment_end = 0) {
+            auto text = source;
+            text.insert(*start, inserted);
+            opts.hot_reload_eval_end = *start + inserted.size();
+            opts.hot_reload_eval_comment_end = comment_end ? *start + comment_end : 0;
+            code.clear();
+            return next.CompileCode(vm.vma.nfr, filename, opts, code, nullptr, text);
+        };
+        // End line comments before the closing parenthesis without adding a source line.
+        auto wrapped = cat("print(", line);
+        auto error = compile(wrapped + ")\n", wrapped.size());
+        if (!error.empty()) error = compile(cat(line, "\n"));
+        if (!error.empty()) return error;
+        auto &statements = next.info.statements;
+        if (statements.size() != base.StatementCount() + 1 ||
+            !statements[ordinal].main_start || *statements[ordinal].main_start < *start ||
+            *statements[ordinal].main_start >= opts.hot_reload_eval_end ||
+            !statements[ordinal].variables.empty() ||
+            statements[ordinal + 1].main_start != opts.hot_reload_eval_end)
+            return "a line must add exactly one statement before the running statement";
+        next.evaluation = ordinal;
+        return {};
+    }
+
     bool Poll(VM &vm) {
-        requests.Collect(0, !vm.hot_reload_pending);
+        requests.Collect(0, evaluating || !vm.hot_reload_pending);
+        // Let a nested loop return on a new request. Apply it only after evaluation ends.
+        if (evaluating) return requests.requested || requests.evaluation.has_value();
         if (vm.hot_reload_pending) return true;
-        if (!std::exchange(requests.requested, false)) return false;
+        auto reload = std::exchange(requests.requested, false);
+        if (!reload && !requests.evaluation) return false;
+        auto line = reload ? std::nullopt : std::exchange(requests.evaluation, std::nullopt);
         if (vm.workers_started) {
             Refuse("worker threads have started");
             return false;
@@ -342,13 +409,17 @@ struct HotReloadSession {
         // The requested program can fail to compile; never rewrite an editor's index here.
         compile_options.index_file.clear();
         string code;
-        auto error = next.CompileCode(vm.vma.nfr, filename, compile_options, code);
+        auto error = line ? CompileEvaluation(vm, *line, next, compile_options, code)
+                          : next.CompileCode(vm.vma.nfr, filename, compile_options, code);
         if (error.empty()) error = next.Link(vm.vma.nfr, code);
         if (!error.empty()) {
-            HotReloadMessage(cat("hot reload compile error: ", error));
+            HotReloadMessage(cat(line ? "hot reload evaluation: " : "hot reload compile error: ",
+                                 error));
             return false;
         }
-        if (auto cause = CheckCode(vm, next); !cause.empty()) {
+        auto cause = CheckCode(vm, next);
+        if (cause.empty()) cause = CheckState(vm);
+        if (!cause.empty()) {
             Refuse(cause);
             return false;
         }
@@ -357,37 +428,63 @@ struct HotReloadSession {
         return true;
     }
 
-    void Apply(VM &vm) {
-        assert(candidate && vm.hot_reload_left && vm.hot_reload_pending);
+    void Swap(VM &vm, size_t index, bool evaluate) {
         assert(vm.fvar_def_backup.empty() && vm.fun_id_stack.empty());
+        auto ordinal = Resume(vm);
+        auto &old = programs[active];
+        auto &next = programs[index];
+        vector<Value> slots(global_capacity, NilVal());
+        for (size_t i = 0; i < ordinal; i++) {
+            auto &vars = old.Statement(i).variables;
+            auto &new_vars = next.Statement(i).variables;
+            for (auto [j, v] : enumerate(vars)) {
+                std::copy_n(vm.fvars_ptr + v.slot, v.width, slots.begin() + new_vars[j].slot);
+            }
+        }
+        active = index;
+        std::copy(slots.begin(), slots.end(), vm.fvars_ptr);
+        vm.vma.meta = next.meta;
+        vm.typetable = next.meta->type_table.data();
+        vm.vma.native_vtables = next.vtables;
+        vm.vma.object_decs = next.object_decs;
+        vm.vma.constant_strings = next.constant_strings;
+        vm.vma.jit_entry = next.entry;
+        vm.udt_lookup.clear();
+        vm.last = { -1, -1 };
+        vm.hot_reload_resume = (int)(evaluate ? *next.evaluation : next.CodeOrdinal(ordinal));
+    }
+
+    void Apply(VM &vm) {
+        assert(vm.hot_reload_left && vm.hot_reload_pending);
+        if (evaluating) {
+            fflush(stdout);
+            auto cause = CheckCode(vm, programs[plain]);
+            if (cause.empty()) cause = CheckState(vm);
+            if (cause.empty()) Swap(vm, plain, false);
+            else {
+                // Skip the evaluated line even when its module must stay active.
+                vm.hot_reload_resume = (int)programs[active].CodeOrdinal(Resume(vm));
+                HotReloadMessage(cat("hot reload: cannot restore program after evaluation: ", cause,
+                                     "; line numbers are shifted until the next reload"));
+            }
+            evaluating = false;
+            return;
+        }
+        assert(candidate);
         if (auto cause = CheckState(vm); !cause.empty()) {
             Refuse(cause);
             candidate.reset();
             return;
         }
-        auto &old = programs.back();
-        auto &next = *candidate;
-        vector<Value> slots(global_capacity, NilVal());
-        for (size_t i = 0; i < (size_t)vm.hot_reload_resume; i++) {
-            auto &vars = old.info.statements[i].variables;
-            auto &new_vars = next.info.statements[i].variables;
-            for (auto [j, v] : enumerate(vars)) {
-                std::copy_n(vm.fvars_ptr + v.slot, v.width, slots.begin() + new_vars[j].slot);
-            }
-        }
-        programs.push_back(std::move(next));
+        evaluating = candidate->evaluation.has_value();
+        programs.push_back(std::move(*candidate));
         candidate.reset();
-        auto &active = programs.back();
-        std::copy(slots.begin(), slots.end(), vm.fvars_ptr);
-        vm.vma.meta = active.meta;
-        vm.typetable = active.meta->type_table.data();
-        vm.vma.native_vtables = active.vtables;
-        vm.vma.object_decs = active.object_decs;
-        vm.vma.constant_strings = active.constant_strings;
-        vm.vma.jit_entry = active.entry;
-        vm.udt_lookup.clear();
-        vm.last = { -1, -1 };
-        HotReloadMessage("hot reload: reloaded");
+        Swap(vm, programs.size() - 1, evaluating);
+        if (!evaluating) {
+            programs[plain].info.sources.clear();
+            plain = active;
+            HotReloadMessage("hot reload: reloaded");
+        }
     }
 };
 
@@ -450,7 +547,8 @@ pair<string, iint> RunHotReload(NativeRegistry &nfr, string fn, const string &ma
             vm.EvalProgram();
             if (!vm.hot_reload_left) break;
             session.Apply(vm);
-            vm.hot_reload_left = vm.hot_reload_pending = false;
+            vm.hot_reload_left = false;
+            vm.hot_reload_pending = session.evaluating;
         }
     #ifdef USE_EXCEPTION_HANDLING
     } catch (const string &s) {
@@ -460,13 +558,14 @@ pair<string, iint> RunHotReload(NativeRegistry &nfr, string fn, const string &ma
         }
         HotReloadMessage(s);
         // The old VM accepted this request but did not apply the reload.
-        if (vm.hot_reload_pending) requests.requested = true;
+        if (session.candidate && !session.candidate->evaluation) requests.requested = true;
         requests.Restart(true);
     }
     #endif
     // EndEval checked the current module's constants. Check those still in old modules too.
     auto current = vm.vma.constant_strings;
-    for (size_t i = 0; i + 1 < session.programs.size(); i++) {
+    for (size_t i = 0; i < session.programs.size(); i++) {
+        if (i == session.active) continue;
         vm.vma.constant_strings = session.programs[i].constant_strings;
         vm.CheckStringConstants();
     }

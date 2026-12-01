@@ -380,6 +380,125 @@ restart_test() (
     esac
 )
 
+evaluation_test() (
+    n=$1
+    dir="$tmp/reload-$n"
+    mkdir "$dir" && cd "$dir" && mkfifo commands || exit 1
+    ready='entry old 1'
+    case "$n" in
+        53|54) cp "$cases/evaluation-poll.lobster" main.lobster || exit 1
+            ready='entry old' ;;
+        55|56|57) ready='entry 1'
+            printf '%s\n' 'def fty() -> int' > main.lobster
+            case "$n" in
+                55) printf '%s\n' 'let keep:fty = fn(): 17' ;;
+                56) printf '%s\n' 'let keep:[fty] = []' ;;
+                57) printf '%s\n' 'class Holder:' '    cb:fty' 'def make():' \
+                    '    let cb:fty = fn(): 17' '    return Holder { cb }' 'let keep = make()' ;;
+            esac >> main.lobster
+            cat "$cases/evaluation-frozen.lobster" >> main.lobster || exit 1 ;;
+        58) cp "$cases/evaluation.lobster" main.lobster &&
+            change 'var count = 1' 'var count = 1
+print(count > 0)' || exit 1 ;;
+        59) printf '%s\n' 'var note = 3' 'print note' > main.lobster &&
+            cat "$cases/evaluation.lobster" >> main.lobster || exit 1 ;;
+        *) cp "$cases/evaluation.lobster" main.lobster || exit 1 ;;
+    esac
+    output="$dir/out" input=commands
+    launch "$bin" --hot-reload main.lobster
+    trap 'kill -KILL "$pid" 2>/dev/null || :; finish || :' EXIT
+    exec 3>commands
+    wait_line "$output" "$ready" || exit 1
+    case "$n" in
+        48) printf '%s\n' 'app.value' >&3 && wait_line "$output" '42' || exit 1 ;;
+        49) printf '%s\n' 'count += 5' >&3 && wait_line "$output" 'entry old 6' || exit 1 ;;
+        50) printf '%s\n' 'unknown_name' '[app]' >&3 &&
+            wait_line "$output.err" 'unknown identifier `unknown_name`' &&
+            wait_line "$output.err" "hot reload refused: the program's set of types changed" ||
+            exit 1 ;;
+        51) printf '%s\n' 'var another = 10' 'let constant = 10' 'def unused(): return 7' >&3 &&
+            wait_line "$output.err" 'nothing to evaluate' || exit 1 ;;
+        52) change 'return "old"' 'return "new"' && printf '%s\n' 'version()' >&3 || exit 1
+            while [ "$(grep -Fxc 'entry old 1' "$output")" -lt 2 ]; do
+                kill -0 "$pid" 2>/dev/null || exit 1
+                sleep 0.02
+            done
+            printf '%s\n' ':reload' >&3 && wait_line "$output" 'entry new 1' || exit 1 ;;
+        53|54) printf '%s\n' 'loop()' >&3 || exit 1
+            while [ "$(grep -Fxc 'entry old' "$output" || :)" -lt 2 ]; do
+                kill -0 "$pid" 2>/dev/null || exit 1
+                sleep 0.02
+            done
+            change 'return "old"' 'return "new"' || exit 1
+            if [ "$n" -eq 53 ]; then
+                printf '%s\n' ':restart' >&3 && wait_line "$output" 'entry new' || exit 1
+            else
+                printf '%s\n' ':reload' 'version()' >&3 && wait_line "$output" 'entry new' || exit 1
+                while [ "$(grep -Fxc 'entry new' "$output" || :)" -lt 2 ]; do
+                    kill -0 "$pid" 2>/dev/null || exit 1
+                    sleep 0.02
+                done
+            fi ;;
+        55|56|57)
+            case "$n" in
+                55) reason='function value in variable keep' ;;
+                56) reason='live vector of functions' ;;
+                57) reason='function value in object of type Holder' ;;
+            esac
+            printf '%s\n' '42' ':reload' >&3 || exit 1
+            while [ "$(grep -Fc "$reason" "$output.err" || :)" -lt 2 ]; do
+                kill -0 "$pid" 2>/dev/null || exit 1
+                sleep 0.02
+            done ;;
+        58) printf '%s\n' '40 + 2 // score' 'count > 0 // check' 'count += 5 // edit' \
+                '40 /* block */ + 3' '"a//b"' 'unknown_name' >&3 &&
+            wait_line "$output.err" 'unknown identifier `unknown_name`' || exit 1 ;;
+        59) printf '%s\n' '40 + 2' '7' '9' 'assert true' >&3 &&
+            wait_line "$output.err" 'assert will always succeed with constant value:' || exit 1 ;;
+    esac
+    touch done || exit 1
+    if [ "$n" -eq 52 ]; then
+        wait_line "$output.err" 'hot reload: waiting for a reload request' || exit 1
+        line=$(grep -n '^assert version' main.lobster | cut -d: -f1)
+        grep -Fq "VM error (main.lobster:$line): assertion failed:" "$output.err" &&
+            change 'assert version() == "old"' 'pass()' && kill -USR1 "$pid" || exit 1
+    fi
+    finish || exit 1
+    trap - EXIT
+    session_pid "$output" && clean "$output" "$output.err" || exit 1
+    case "$n" in
+        48) printf '%s\n' 'entry old 1' 42 'entry old 1' 'end 1' | cmp - "$output" ;;
+        49) printf '%s\n' 'entry old 1' 6 'entry old 6' 'end 6' | cmp - "$output" ;;
+        50) printf '%s\n' 'entry old 1' 'end 1' | cmp - "$output" &&
+            printf '%s\n' 'print "NOT RUN"' > leave.commands || exit 1
+            input="$dir/leave.commands"
+            run_case evaluation-leave-refusal "$dir/out.leave" hot &&
+                printf '%s\n' 'entry 1' 'entry 2' | cmp - "$dir/out.leave" &&
+                grep -Fq 'hot reload refused: live vector of functions' "$dir/out.leave.err" &&
+                clean "$dir/out.leave" "$dir/out.leave.err" ;;
+        51) printf '%s\n' 'entry old 1' 'end 1' | cmp - "$output" &&
+            [ "$(grep -Fc 'cannot define a top-level variable' "$output.err")" -eq 2 ] ;;
+        52) printf '%s\n' 'entry old 1' old 'entry old 1' 'entry new 1' 'end 1' \
+                'entry new 1' 'end 1' | cmp - "$output" &&
+            [ "$(grep -Fxc 'hot reload: reloaded' "$output.err")" -eq 1 ] ;;
+        53) printf '%s\n' 'entry old' 'entry old' 'entry new' | cmp - "$output" &&
+            [ "$(grep -Fxc "hot reload: pid $pid" "$output.err")" -eq 2 ] ;;
+        54) printf '%s\n' 'entry old' 'entry old' 'entry old' 'entry new' new 'entry new' |
+                cmp - "$output" &&
+            [ "$(grep -Fxc 'hot reload: reloaded' "$output.err")" -eq 1 ] ;;
+        55|56|57) [ "$(grep -Fc 'entry ' "$output")" -eq 1 ] &&
+            grep -Fxq 'end 1' "$output" && ! grep -Fxq 42 "$output" ;;
+        58) printf '%s\n' true 'entry old 1' 42 'entry old 1' true 'entry old 1' 6 \
+                'entry old 6' 43 'entry old 6' 'a//b' 'entry old 6' 'end 6' | cmp - "$output" &&
+            line=$(grep -n '^run(' main.lobster | cut -d: -f1) &&
+            grep -Fq "main.lobster($line): error: unknown identifier \`unknown_name\`" \
+                "$output.err" ;;
+        59) [ "$(grep -Fc 'warning: use `let` to declare `note`' "$output.err")" -eq 1 ] &&
+            [ "$(grep -Fc 'warning: assert will always succeed with constant value:' "$output.err")" -eq 1 ] &&
+            grep -Fxq 42 "$output" && grep -Fxq 7 "$output" && grep -Fxq 9 "$output" ;;
+    esac
+)
+
 terminal_test() (
     dir="$tmp/reload-$1"
     mkdir "$dir" && cd "$dir" || exit 1
@@ -394,10 +513,11 @@ else
 fi
 
 passed=0 failed=0
-for test in state builtin $(seq 1 47) $terminal_tests; do
+for test in state builtin $(seq 1 59) $terminal_tests; do
     case "$test" in
         state|builtin) set -- "${test}_test" ;;
         4[0-7]) set -- restart_test "$test" ;;
+        4[89]|5[0-9]) set -- evaluation_test "$test" ;;
         tty-*) set -- terminal_test "$test" ;;
         *) set -- reload_test "$test" ;;
     esac

@@ -16,6 +16,7 @@
 #define LOBSTER_LEX
 
 #include "lobster/ttypes.h"
+#include "lobster/compiler.h"
 
 namespace lobster {
 
@@ -53,14 +54,15 @@ struct LoadedFile : Line {
     // `stringsource` is the contents of `fn`: whoever includes a file loads it (see
     // Lex::Include, and Compile for the main file), such that failing to is an error where
     // it is included.
-    LoadedFile(string_view fn, vector<pair<string, string>> &fns, string_view stringsource)
+    LoadedFile(string_view fn, vector<pair<string, string>> &fns, string_view stringsource,
+               const string &path)
         : Line(1, (int)fns.size()) {
         *source.get() = stringsource;
         prevtokenstart = prevtokenend = tokenstart = linestart = p = source.get()->c_str();
 
         indentstack.push_back({ 0, false });
 
-        fns.push_back({ string(fn), LastAbsPathLoaded() });
+        fns.push_back({ string(fn), path });
         filename = fn;
     }
 };
@@ -71,6 +73,8 @@ struct Lex : LoadedFile {
     vector<std::shared_ptr<string>> allsources;
 
     vector<pair<string, string>> &filenames;
+    const SourceFiles *source_files;
+    const char *line_comment_end = nullptr;  // End of the typed text in an evaluation wrapper.
 
     set<string_view> namespaces;
 
@@ -88,8 +92,10 @@ struct Lex : LoadedFile {
     size_t last_error_token = (size_t)-1;
 
     Lex(string_view fn, vector<pair<string, string>> &fns, const vector<string_view> &extra_namespaces,
-        string_view _ss, int max_errors)
-        : LoadedFile(fn, fns, _ss), filenames(fns), max_errors(max_errors) {
+        string_view _ss, int max_errors, const SourceFiles *source_files = nullptr)
+        : LoadedFile(fn, fns, _ss, source_files ? source_files->find(fn)->second.first
+                                              : LastAbsPathLoaded()),
+          filenames(fns), source_files(source_files), max_errors(max_errors) {
         for (auto s : extra_namespaces) namespaces.insert(s);
         allsources.push_back(source);
         if (!fn.empty()) allfiles.insert(string(fn));
@@ -135,8 +141,20 @@ struct Lex : LoadedFile {
         }
         // Loaded before switching to it, such that a file that can't be found is an error in
         // the file importing it, which then carries on.
-        string src;
-        if ((relative || LoadFile(cat("modules/", _fn), &src) < 0) && LoadFile(_fn, &src) < 0) {
+        string src, path;
+        string_view text;
+        if (source_files) {
+            auto file = source_files->find(_fn);
+            if (file != source_files->end()) {
+                path = file->second.first;
+                text = *file->second.second;
+            }
+        } else if ((!relative && LoadFile(cat("modules/", _fn), &src) >= 0) ||
+                   LoadFile(_fn, &src) >= 0) {
+            path = LastAbsPathLoaded();
+            text = src;
+        }
+        if (!text.data()) {
             // Do specialized message for this file, since it always confuses people
             // that like to move the exe away from the standard location for some reason.
             Report(_fn == "stdtype.lobster"
@@ -147,7 +165,7 @@ struct Lex : LoadedFile {
         }
         allfiles.insert(string(_fn));
         parentfiles.push_back(*this);
-        *((LoadedFile *)this) = LoadedFile(_fn, filenames, src);
+        *((LoadedFile *)this) = LoadedFile(_fn, filenames, text, path);
         allsources.push_back(source);
         FirstToken();
         return true;
@@ -404,7 +422,7 @@ struct Lex : LoadedFile {
                 second('=', T_DIVEQ);
                 cont = false;
                 if (*p == '/') {
-                    while (*p != '\n' && *p != '\0') p++;
+                    while (*p != '\n' && *p != '\0' && p != line_comment_end) p++;
                     break;
                 } else if (*p == '*') {
                     for (;;) {
@@ -845,11 +863,15 @@ struct Lex : LoadedFile {
     void SuppressErrorsHere() { last_error_token = token_count; }
 
     bool warnings_to_stderr = false;
+    int warnings_only_on_main_line = 0;
     std::set<string> all_warnings;
     void Warn(string_view msg, const Line *ln = nullptr) {
         // Once there are errors, warnings are likely about what those left behind.
         if (num_errors) return;
-        auto warning = Location(ln ? *ln : *this) + ": warning: " + msg;
+        auto &where = ln ? *ln : *this;
+        if (warnings_only_on_main_line && (where.fileidx != 0 || where.line != warnings_only_on_main_line))
+            return;
+        auto warning = Location(where) + ": warning: " + msg;
         auto [_it, was_inserted] = all_warnings.insert(warning);
         if (!was_inserted) return;
         if (warnings_to_stderr) {

@@ -31,6 +31,9 @@ struct Query {
     vector<pair<string, string>> *filenames = nullptr;
 };
 
+// Source names, resolved paths and contents of one hot reload compile.
+using SourceFiles = map<string, pair<string, std::shared_ptr<string>>, less<>>;
+
 // How to compile, with the defaults compile_run_code() uses; main.cpp sets these from its
 // command line.
 struct CompileOptions {
@@ -59,6 +62,9 @@ struct CompileOptions {
     // Emit a resumable top-level body for a libtcc session.
     bool hot_reload = false;
     struct HotReloadInfo *hot_reload_info = nullptr;
+    const SourceFiles *hot_reload_sources = nullptr;  // Imports for an evaluated line.
+    size_t hot_reload_eval_start = 0, hot_reload_eval_end = 0;
+    size_t hot_reload_eval_comment_end = 0;  // The wrapper's closing parenthesis.
 };
 
 // Compiles the source in `stringsource`, or the file `fn` when none is given (a view of

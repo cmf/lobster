@@ -326,16 +326,38 @@ string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
         stringsource = mainsource;
     }
     vector<pair<string, string>> filenames;
-    Lex lex(fn, filenames, nfr.namespaces, stringsource, opts.max_errors);
+    Lex lex(fn, filenames, nfr.namespaces, stringsource, opts.max_errors,
+            opts.hot_reload_sources);
     lex.warnings_to_stderr = opts.hot_reload;
+    if (opts.hot_reload_sources) {
+        auto prefix = stringsource.substr(0, opts.hot_reload_eval_start);
+        lex.warnings_only_on_main_line = 1 + (int)std::count(prefix.begin(), prefix.end(), '\n');
+        if (opts.hot_reload_eval_comment_end)
+            lex.line_comment_end = lex.source->data() + opts.hot_reload_eval_comment_end;
+    }
     SymbolTable st(lex);
     Parser parser(nfr, lex, st);
+    vector<optional<size_t>> statement_starts;
+    if (opts.hot_reload_info) parser.hot_reload_starts = &statement_starts;
     parser.Parse();
     // Each pass recovers from its errors and collects them (see Lex::Report), and assumes
     // the ones before it had none.
     if (lex.num_errors) return lex.errors;
+    if (opts.hot_reload_sources) {
+        bool executable = false;
+        auto &body = *st.toplevel->overload->gbody;
+        for (auto [i, start] : enumerate(statement_starts)) {
+            if (!start || *start < opts.hot_reload_eval_start ||
+                *start >= opts.hot_reload_eval_end) continue;
+            auto stmt = HotReloadStatement(body.children[i], i + 1 == body.children.size());
+            if (Is<Define>(stmt)) return "cannot define a top-level variable";
+            if (!HotReloadDeclaration(stmt)) executable = true;
+        }
+        if (!executable) return "nothing to evaluate";
+    }
     if (opts.hot_reload_info) {
-        auto error = HotReloadInfoBuilder{ *opts.hot_reload_info }.RecordParsed(st, filenames);
+        auto error = HotReloadInfoBuilder{ *opts.hot_reload_info }.RecordParsed(
+            st, lex, statement_starts);
         if (!error.empty()) return error;
     }
     DeclChecker dc(st, nfr);
@@ -624,7 +646,10 @@ BUILTIN(compile_run_c_code, "code,input", "SS", "S?S?",
     return CompileRunCCode(vm, result, code, input);
 }
 
-BUILTIN(hot_reload, "", "", "B", "checks for a pending hot reload")
+BUILTIN(hot_reload, "", "", "B",
+    "checks for a pending reload or terminal evaluation under --hot-reload. if true, return"
+    " from the running loop to top level so the session can apply it and run that top-level"
+    " statement again. always returns false without --hot-reload.")
 (VM &vm) {
     return vm.hot_reload_hook && vm.hot_reload_hook(vm);
 }

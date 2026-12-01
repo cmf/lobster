@@ -44,6 +44,9 @@ Format: `lobster [ OPTIONS ] [ FILE ] [ -- ARGS ]`
     up, but is much closer in speed to `--cpp`. Ideal for speed-sensitive applications
     during development.
 
+-   `--hot-reload` : enables live code reload and terminal evaluation for a running program.
+    See “Hot reload” below.
+
 -   `--cpp` : compiles to a .cpp file. Please make sure to follow
     [implementation](implementation.html) on how to use this feature.
     Useful if you’ve created something in Lobster that could use a bit more speed,
@@ -126,6 +129,69 @@ Format: `lobster [ OPTIONS ] [ FILE ] [ -- ARGS ]`
 
 Lobster source code may start with a shebang `#!` so you can embed the command-line in
 a Lobster script.
+
+Hot reload
+----------
+
+Use `bin/lobster --hot-reload main.lobster` during development. This mode needs the
+`libtcc` JIT on POSIX. It does not work with `--mir`, `--cpp`, or `--rcstats`.
+
+Keep anything that needs to survive a reload in top-level variables. For example,
+initialize the application once, then call the loop from a separate top-level statement:
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ lobster
+let app = init(command_line_arguments())
+run(app)
+shutdown(app)
+
+def run(app):
+    while app.running:
+        if hot_reload(): return
+        // Run one frame here.
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Call `hot_reload()` between frames. On `true`, return to the top level (use `break`
+if the loop is at top level). The session runs the current top-level statement again
+from its start. It does not rerun completed statements. Loop locals are new each time.
+Without `--hot-reload`, `hot_reload()` always returns `false`.
+
+Saving a file does not request a reload. Type `:reload` and press Enter, or send
+`SIGUSR1` to the process id printed at startup. Only send this signal to a program
+run with `--hot-reload`. Type `:restart` to start over with fresh state. A compile
+error at launch or a runtime error puts the session in waiting mode until a reload
+request can compile and start the program. The debugger, if enabled, opens first on
+a runtime error. The session reads terminal input only in the foreground.
+
+Other input lines are Lobster code. The session evaluates each line once in the main
+file, just before the running statement. It prints a result, if any, to standard
+output and restores the program's code. Session messages go to standard error.
+The running statement must start in the main file. A line can use functions and
+read or change existing top-level variables. It cannot see locals or variables
+from later statements, define a top-level variable, or span multiple input lines.
+A line that only declares something has nothing to evaluate. An evaluation compile
+reports warnings only for the typed line.
+
+If an evaluated line calls a function that polls `hot_reload()`, `:restart` still
+restarts when read. A pending reload or another line makes `hot_reload()` return
+`true` so the function can return. The session handles the pending request after
+the current evaluation ends.
+
+A compile error or a refusal before the loop returns leaves the program running
+without interruption. If the session finds a function value that was stored in
+state after `hot_reload()` returned `true`, it refuses the evaluation and re-enters
+the current statement with the old code. The line does not run. If the line runs
+but prevents the session from restoring the original code, the session reports
+that line numbers are shifted until the next successful reload.
+
+Reload and evaluation refuse changes to completed statements (other than layout
+and comments), their variable types, or the program's set of types or type layouts.
+They also refuse live function values or vectors of functions (including empty
+ones), active nilability promotions at the running statement, duplicate type names
+in the same file, `static` or `static_frame` variables, and programs that started
+worker threads. A stored `typeof` result may become stale and is not checked.
+Restart after major type changes or to rebuild data initialized from changed code.
+Each accepted reload keeps the old compiled module in memory because strings can
+still refer to it.
 
 Default directories
 -------------------

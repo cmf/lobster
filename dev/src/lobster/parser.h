@@ -25,6 +25,8 @@ struct Parser {
     set<string> pakfiles;
     // Each file imported, where it was first imported, and its fileidx.
     vector<pair<Line, int>> imports;
+    // Token offsets of the top-level statements that start in the main file.
+    vector<optional<size_t>> *hot_reload_starts = nullptr;
     struct BlockScope {
         Block *block;
         int for_nargs;
@@ -300,6 +302,18 @@ struct Parser {
     }
 
     void ParseTopExp(Block *list, bool isprivate = false) {
+        if (!hot_reload_starts || list != st.toplevel->overload->gbody) {
+            ParseTopExpImpl(list, isprivate);
+            return;
+        }
+        optional<size_t> start;
+        if (lex.fileidx == 0 && !AtEndOfFile()) start = lex.tokenstart - lex.source->data();
+        ParseTopExpImpl(list, isprivate);
+        // An import may already have recorded the first statement in the included file.
+        hot_reload_starts->resize(list->children.size(), start);
+    }
+
+    void ParseTopExpImpl(Block *list, bool isprivate) {
         switch(lex.token) {
             case T_NAMESPACE:
                 if (st.scopelevels.size() != 1 || isprivate)
@@ -323,7 +337,7 @@ struct Parser {
                 if (st.scopelevels.size() != 1 || isprivate)
                     Error("private must be used at file scope");
                 lex.Next();
-                ParseTopExp(list, true);
+                ParseTopExpImpl(list, true);
                 break;
             case T_INCLUDE: {
                 if (isprivate)
@@ -371,7 +385,8 @@ struct Parser {
                     break;
                 }
                 if (from) {
-                    AddDataDir(fn);
+                    // Evaluation reuses the live program's sources, not the search path.
+                    if (!lex.source_files) AddDataDir(fn);
                     break;
                 }
                 // The lexer generates no linefeed at the end of a file, so

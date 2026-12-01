@@ -177,18 +177,27 @@ restarts when read. A pending reload or another line makes `hot_reload()` return
 the current evaluation ends.
 
 A compile error or a refusal before the loop returns leaves the program running
-without interruption. If the session finds a function value that was stored in
-state after `hot_reload()` returned `true`, it refuses the evaluation and re-enters
-the current statement with the old code. The line does not run. If the line runs
+without interruption. If the session finds a function or `typeid` value that was
+stored in state after `hot_reload()` returned `true`, it refuses the evaluation
+and re-enters the current statement with the old code. The line does not run. If the line runs
 but prevents the session from restoring the original code, the session reports
 that line numbers are shifted until the next successful reload.
 
 Reload and evaluation refuse changes to completed statements (other than layout
-and comments), their variable types, or the program's set of types or type layouts.
-They also refuse live function values or vectors of functions (including empty
-ones), active nilability promotions at the running statement, duplicate type names
-in the same file, `static` or `static_frame` variables, and programs that started
-worker threads. A stored `typeof` result may become stale and is not checked.
+and comments) or to the types of variables those statements defined. You can add
+new types and change layouts that live state does not use. Class and struct
+layouts used by live state must stay the same, including their ancestors. Classes
+with live instances must still appear in the switch and virtual-call tables they
+need. Enums used by live state must keep their definitions. Each live object must
+match exactly one type in the new program. A type refusal names the type or the
+kept variable. If a variable's old and new types depend on inferred lambda types,
+reload and evaluation skip the type comparison and can keep only `nil`.
+Reload and evaluation also refuse live function or `typeid` values and vectors
+of these types (including empty vectors). A `typeid` holds an offset into the old
+program's type table. If a `typeof` result becomes a plain `int`, the session
+cannot detect it and the offset may become stale. Other causes for refusal are
+active nilability promotions at the running statement, duplicate type names in
+the same file, `static` or `static_frame` variables, and worker threads.
 Restart after major type changes or to rebuild data initialized from changed code.
 Each accepted reload keeps the old compiled module in memory because strings can
 still refer to it.

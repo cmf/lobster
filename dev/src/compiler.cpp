@@ -673,7 +673,9 @@ void RegisterCoreLanguageBuiltins(NativeRegistry &nfr) {
     RegisterBuiltin(nfr, "", "noise", noise_builtins);
 }
 
-#if !LOBSTER_ENGINE
+// LOBSTER_HOST_ENGINE: the program embedding the language core defines EnginePreInit() itself,
+// to register its own builtins, without the default engine.
+#if !LOBSTER_ENGINE && !LOBSTER_HOST_ENGINE
 FileLoader EnginePreInit(NativeRegistry &nfr) {
     nfr.DoneRegistering();
     return DefaultLoadFile;

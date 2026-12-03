@@ -103,6 +103,7 @@ int main(int argc, char* argv[]) {
         bool dump_builtins = false;
         bool dump_names = false;
         bool c_out = false;
+        string cpp_out;  // Absolute or relative to the current dir, see --cpp-out.
         const char *default_lpak = "default.lpak";
         const char *lpak = nullptr;
         string fn;
@@ -117,6 +118,7 @@ int main(int argc, char* argv[]) {
             "Compile & run FILE, or omit FILE to load default.lpak\n"
             "--help                  This help.\n"
             "--cpp                   Compile to C++ code, don't run (see implementation.md!).\n"
+            "--cpp-out FILE          Where --cpp writes the C++ (default: inside the repo).\n"
             "--pak                   Generate lpak file, don't run.\n"
             "--rpak                  Generate lpak file, include runnable code, don't run.\n"
             "--import RELDIR         Additional dir (relative to FILE) to load imports from\n"
@@ -162,6 +164,12 @@ int main(int argc, char* argv[]) {
                 else if (a == "--pak") { lpak = default_lpak; }
                 else if (a == "--rpak") { lpak = default_lpak; opts.code_pak = true; }
                 else if (a == "--cpp") { opts.jit_mode = false; }
+                else if (a == "--cpp-out") {
+                    arg++;
+                    if (arg >= argc) THROW_OR_ABORT("missing --cpp-out file");
+                    opts.jit_mode = false;
+                    cpp_out = argv[arg];
+                }
                 else if (a == "--parsedump") { parsedump = true; }
                 else if (a == "--verbose") { min_output_level = OUTPUT_INFO; }
                 else if (a == "--debug") { min_output_level = OUTPUT_DEBUG; }
@@ -375,8 +383,9 @@ int main(int argc, char* argv[]) {
             return (int)ret.second;
         } else {
             // FIXME: make less hard-coded.
-            auto out = "dev/compiled_lobster/src/compiled_lobster.cpp";
-            FILE *f = fopen((MainDir() + out).c_str(), "w");
+            string out = "dev/compiled_lobster/src/compiled_lobster.cpp";
+            if (!cpp_out.empty()) out = cpp_out;
+            FILE *f = fopen((cpp_out.empty() ? MainDir() + out : out).c_str(), "w");
             if (f) {
                 fputs(c_codegen.c_str(), f);
                 fclose(f);

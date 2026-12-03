@@ -20,6 +20,12 @@
 
 namespace lobster {
 
+#if LOBSTER_HOST_DEBUGGER
+// Provided by the embedding runtime. The hook runs before any VM frames unwind.
+void HostDebuggerOnError(VM &vm, bool dump);
+void HostDebuggerVMClosed(VM &vm);
+#endif
+
 bool g_rcstats_enabled = false;
 vector<RcStatSite> g_rcstat_sites;
 vector<int64_t> g_rcstat_counts;
@@ -86,6 +92,9 @@ VM::VM(VMArgs &&vmargs)
 }
 
 VM::~VM() {
+    #if LOBSTER_HOST_DEBUGGER
+        HostDebuggerVMClosed(*this);
+    #endif
     TerminateWorkers();
 
     #if LOBSTER_FRAME_PROFILER == 2
@@ -711,7 +720,13 @@ Value VM::Error(string err) {
         ErrorBase(err);
     } else {
         ErrorBase(err);
-        #if LOBSTER_ENGINE
+        #if LOBSTER_HOST_DEBUGGER
+            if (vma.runtime_checks >= RUNTIME_DEBUGGER) {
+                HostDebuggerOnError(*this, vma.runtime_checks >= RUNTIME_DEBUGGER_DUMP);
+            } else if (vma.runtime_checks >= RUNTIME_DEBUG_DUMP) {
+                DumpStackTraceMemory(err);
+            }
+        #elif LOBSTER_ENGINE
             if (vma.runtime_checks >= RUNTIME_DEBUGGER) {
                 BreakPoint(*this, errmsg, vma.runtime_checks >= RUNTIME_DEBUGGER_DUMP);
             } else if (vma.runtime_checks >= RUNTIME_DEBUG_DUMP) {

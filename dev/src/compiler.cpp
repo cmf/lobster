@@ -718,7 +718,11 @@ extern "C" int RunCompiledCodeMain(int argc, const char *const *argv, const VMMe
             const_strings,
             nullptr,
             false,
-            RUNTIME_ASSERT
+            #if LOBSTER_HOST_DEBUGGER
+                RUNTIME_DEBUGGER
+            #else
+                RUNTIME_ASSERT
+            #endif
         };
         for (int arg = 1; arg < argc; arg++) { vmargs.program_args.push_back(argv[arg]); }
         lobster::VMAllocator vma(std::move(vmargs));

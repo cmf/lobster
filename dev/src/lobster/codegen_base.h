@@ -92,6 +92,9 @@ struct CodeGenBase {
     vector<int> breaks;
     vector<const Node *> node_context;
     int runtime_checks;
+    // --hot-reload with --runtime-debugger. Only this mode emits the scope table and the
+    // extra line updates that :locals relies on, see GenDebugScopes.
+    bool debug_session;
     // See --rcstats: what the inc/dec being emitted is for (rc_tag groups sites, rc_extra
     // details one), and whether to leave the one being emitted uncounted because it is
     // counted elsewhere.
@@ -197,6 +200,7 @@ struct CodeGenBase {
 
     CodeGenBase(CodeGen &codegen, Parser &_p, SymbolTable &_st, const CompileOptions &opts)
         : codegen(codegen), parser(_p), st(_st), runtime_checks(opts.runtime_checks),
+          debug_session(opts.hot_reload && opts.runtime_checks >= RUNTIME_DEBUGGER),
           rcstats(opts.rcstats), cpp(!opts.jit_mode), mir(opts.jit_mode && opts.jit_options.mir) {}
 
     virtual ~CodeGenBase() = default;

@@ -839,19 +839,31 @@ terminal_test() (
     python3 -I "$testdir/terminal.py" "$bin" "$1" && clean out out.err
 )
 
-terminal_tests=
+debugger_test() (
+    dir="$tmp/reload-$1"
+    mkdir "$dir" && cd "$dir" || exit 1
+    python3 -I "$testdir/debugger.py" "$bin" "${1#dbg-}" && clean out out.err
+)
+
+terminal_tests= debugger_tests=
 if command -v python3 >/dev/null 2>&1; then
-    terminal_tests='tty-runtime tty-compile tty-restart tty-key tty-signal tty-foreground'
+    terminal_tests='tty-runtime tty-compile tty-restart tty-key tty-signal tty-foreground
+                    tty-debug-foreground tty-debug-background'
+    debugger_tests='dbg-stack dbg-captured dbg-reload dbg-restart dbg-error-continue
+                    dbg-error-reload dbg-error-quit dbg-evaluation dbg-eof dbg-scope-loop
+                    dbg-scope-frames dbg-scope-error dbg-scope-iflet dbg-scope-iflet-freed
+                    dbg-scope-constructs dbg-scope-predecl dbg-eval-lines dbg-eval-error'
 else
-    echo 'SKIP: terminal tests (python3 not available)'
+    echo 'SKIP: terminal and debugger tests (python3 not available)'
 fi
 
-# The regular driver expects an engine-off binary. Use --engine for the legacy window cases.
+# The regular driver expects an engine-off binary. --engine also tests the debugger's text
+# fallback when the engine is present but has no main window.
 if [ "${2:-}" = --engine ]; then
-    tests='engine-no-dump engine-worker-always engine-worker-true'
+    tests="engine-no-dump engine-worker-always engine-worker-true $debugger_tests"
 else
     tests="state builtin $(seq 1 123) $terminal_tests debug-always debug-true debug-false
-           debug-error debug-frame debug-frame-error"
+           debug-error debug-frame debug-frame-error $debugger_tests"
 fi
 passed=0 failed=0
 for test in $tests; do
@@ -863,6 +875,7 @@ for test in $tests; do
         4[89]|5[0-9]|79|88|99|115) set -- evaluation_test "$test" ;;
         11[7-9]|12[0-3]) set -- vector_storage_test "$test" ;;
         tty-*) set -- terminal_test "$test" ;;
+        dbg-*) set -- debugger_test "$test" ;;
         *) set -- reload_test "$test" ;;
     esac
     if "$@"; then

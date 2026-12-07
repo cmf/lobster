@@ -17,7 +17,6 @@
 #include "lobster/vmops.h"
 
 #include "lobster/debugger.h"
-#include "lobster/hotreload.h"
 #include "lobster/lobsterreader.h"
 
 namespace lobster {
@@ -581,9 +580,11 @@ void SetDebuggerWindow(DebuggerWindow window) {
     debugger_window = window;
 }
 
+#if !VM_JIT_MODE || defined(_WIN32)
 optional<DebugAction> DebugPoll(VM &, DebugStopKind) {
     return std::nullopt;
 }
+#endif
 
 DebugAction DebugStop(VM &vm, string_view reason, DebugStopKind kind) {
     bool active = vm.vma.debug_session;
@@ -591,27 +592,13 @@ DebugAction DebugStop(VM &vm, string_view reason, DebugStopKind kind) {
     if (active) {
         if (vm.is_worker) return DebugAction::Continue;
         if (dump) vm.DumpStackTraceMemory(vm.errmsg);
+        #if VM_JIT_MODE && !defined(_WIN32)
+            if (vm.hot_reload_session) return DebugSessionStop(vm, reason, kind, debugger_window);
+        #endif
     }
     if (debugger_window) {
         if (auto action = debugger_window(vm, reason, kind, dump && !active)) return *action;
     }
-    #if VM_JIT_MODE && !defined(_WIN32)
-        if (active) {
-            auto &meta = *vm.vma.meta;
-            string_view file = vm.vma.programname;
-            if (vm.last.fileidx >= 0 && (size_t)vm.last.fileidx < meta.file_names.size()) {
-                file = meta.file_names[vm.last.fileidx];
-            }
-            string_view function = "program";
-            if (!vm.fun_id_stack.empty()) {
-                auto sf_idx = *vm.fun_id_stack.back().funstartinfo;
-                function = meta.function_names[meta.subfunctions_to_function[sf_idx]];
-            }
-            HotReloadMessage(cat("debug: stopped at ", file, ":", vm.last.line, " in ", function,
-                                 " (", kind == DebugStopKind::Error ? "error: " : "",
-                                 reason.substr(0, reason.find_first_of("\r\n")), ")\n(debug)"));
-        }
-    #endif
     return DebugAction::Continue;
 }
 
@@ -1231,7 +1218,17 @@ void CRtAssertFailed(VM *vm, int line, int fileidx, LString *text) {
 void CRtRestoreBackup(VM *vm, int i) { RestoreBackup(*vm, i); }
 int CRtGetTypeSwitchID(VM *vm, LObject *self, int vtable_idx) { return GetTypeSwitchID(*vm, self, vtable_idx); }
 void CRtPushFunId(VM *vm, const int *id, StackPtr locals) { PushFunId(*vm, id, locals); }
-void CRtPopFunId(VM *vm) { PopFunId(*vm); }
+void CRtPopFunId(VM *vm) {
+    #if VM_JIT_MODE && !defined(_WIN32)
+        // A second call within the same statement must see the caller's location, not
+        // the last statement of the callee that just returned.
+        if (vm->vma.debug_session) {
+            auto &frame = vm->fun_id_stack.back();
+            vm->last = { frame.line, frame.fileidx };
+        }
+    #endif
+    PopFunId(*vm);
+}
 #if LOBSTER_FRAME_PROFILER
 ___tracy_c_zone_context CRtStartProfile(___tracy_source_location_data *tsld) {
     return StartProfile(tsld);

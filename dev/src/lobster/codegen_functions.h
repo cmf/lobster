@@ -41,6 +41,11 @@ struct CodeGenFunctions : virtual CodeGenBase {
     Types f_ret_types;
     vector<int> f_args;
     vector<int> f_defs;
+    // In a debugger session, per slot of f_defs: the file and last line of its declaration
+    // and the last statement line of its scope (a line of -1: unknown), see DebugLocals.
+    vector<int> f_def_scopes;
+    // The line of the statement being generated, see Generate(const Block &).
+    Line debug_stat_line { -1, -1 };
     vector<int> ownedvars;
     vector<bool> hot_reload_globals;
     bool HotReloadGlobal(int slot) const {
@@ -267,6 +272,12 @@ struct CodeGenFunctions : virtual CodeGenBase {
             funstarttables.insert(funstarttables.end(), f_args.begin(), f_args.end());
             funstarttables.push_back((int)f_defs.size());
             funstarttables.insert(funstarttables.end(), f_defs.begin(), f_defs.end());
+            // Trailing data, which VM::DumpStackFrame does not read.
+            if (debug_session) {
+                assert(f_def_scopes.size() == f_defs.size() * 3);
+                funstarttables.insert(funstarttables.end(), f_def_scopes.begin(),
+                                      f_def_scopes.end());
+            }
         }
         for (int i = 0; i < (int)f_keeps.size(); i++) {
             SetNil(fb, KeepVar(i));
@@ -362,13 +373,57 @@ struct CodeGenFunctions : virtual CodeGenBase {
         has_profile = false;
     }
 
-    void GenStatDebug(const Node *c) {
+    void GenStatDebug(const Node *c) { GenLineDebug(c->line); }
+
+    void GenLineDebug(const Line &line) {
         if (runtime_checks >= RUNTIME_STACK_TRACE) {
+            debug_stat_line = line;
             if (cpp) {
-                append(cb, "    vm.last = {", c->line.line, ", ", c->line.fileidx, "};\n");
+                append(cb, "    vm.last = {", line.line, ", ", line.fileidx, "};\n");
             } else {
-                append(cb, "    vm->last_line = ", c->line.line, ";\n");
-                append(cb, "    vm->last_fileidx = ", c->line.fileidx, ";\n");
+                append(cb, "    vm->last_line = ", line.line, ";\n");
+                append(cb, "    vm->last_fileidx = ", line.fileidx, ";\n");
+            }
+        }
+    }
+
+    // A local is in scope after its declaration statement, up to the last statement line of
+    // its lexical scope as the parser recorded it (Ident::scope_end). No goto exists, so at
+    // a statement line in that range the declaration has run in the current activation of
+    // the scope. Any line of the declaration statement itself (its initializer can hold
+    // blocks) is not in the range.
+    void GenDebugScopes(SubFunction &sf) {
+        f_def_scopes.clear();
+        if (!debug_session) return;
+        // The file, the last line of the declaration, and the end of its scope.
+        map<const SpecIdent *, std::array<int, 3>> scopes;
+        sf.sbody->Iterate([&](Node *n) {
+            auto block = Is<Block>(n);
+            if (!block) return;
+            for (auto c : block->children) {
+                auto def = Is<Define>(c);
+                // A pre-declaration gives no value: the name is readable after its later
+                // initializing Define only, as the typechecker decides (see Check(Define &)).
+                if (!def || Is<DefaultVal>(def->child)) continue;
+                int last = -1;
+                c->Iterate([&](Node *m) {
+                    if (m->line.fileidx == c->line.fileidx) last = std::max(last, m->line.line);
+                });
+                for (auto &p : def->tsids) {
+                    auto id = p.sid->id;
+                    // The scope end is in the file of the name, else unknown.
+                    auto end = id->line.fileidx == c->line.fileidx ? id->scope_end : -1;
+                    scopes.emplace(p.sid, std::array<int, 3> { c->line.fileidx,
+                                                                 end < 0 ? -1 : last, end });
+                }
+            }
+        });
+        for (auto &local : sf.locals) {
+            if (local.sid->constprop) continue;
+            auto it = scopes.find(local.sid);
+            auto scope = it == scopes.end() ? std::array<int, 3> { -1, -1, -1 } : it->second;
+            for (int i = 0; i < ValWidth(local.sid->type); i++) {
+                f_def_scopes.insert(f_def_scopes.end(), scope.begin(), scope.end());
             }
         }
     }
@@ -446,6 +501,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
         };
         emitvars(sf.args, f_args);
         emitvars(sf.locals, f_defs);
+        GenDebugScopes(sf);
 
         auto profile = sf.attributes.find("profile");
         if (profile != sf.attributes.end() && LOBSTER_FRAME_PROFILER) {
@@ -521,6 +577,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
     void Generate(const Block &node, size_t retval) {
         auto tstack_start = tstack_size;
         (void)tstack_start;
+        auto stat_line = debug_stat_line;
         for (auto c : node.children) {
             GenStatDebug(c);
             if (c != node.children.back()) {
@@ -532,6 +589,9 @@ struct CodeGenFunctions : virtual CodeGenBase {
                 TakeTemp(retval, true);
             }
         }
+        // The rest of the enclosing statement, such as a loop condition or a call after this
+        // block, is outside the scope of this block's locals. See GenDebugScopes.
+        if (debug_session && stat_line.line >= 0) GenLineDebug(stat_line);
     }
 
     void Generate(const Seq &node, size_t retval) {

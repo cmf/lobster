@@ -11,6 +11,7 @@
     #include <libproc.h>
 #endif
 
+#include "lobster/debugger.h"
 #include "lobster/hotreload.h"
 #include "lobster/tonative.h"
 
@@ -49,6 +50,25 @@ static bool TakeReloadSignal() {
     return sigwait(&signal, &received) == 0;
 }
 
+static string_view DebugTrim(string_view text) {
+    auto first = text.find_first_not_of(" \t\r");
+    if (first == string_view::npos) return {};
+    return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+}
+
+static string_view DebugCommandName(string_view line) {
+    return line.substr(0, line.find_first_of(" \t\r"));
+}
+
+static bool DebugStoppedCommand(string_view command) {
+    return command == ":bt" || command == ":frame" || command == ":locals" || command == ":c";
+}
+
+static void DebugReply(string output = {}) {
+    if (!output.empty() && output.back() != '\n') output += '\n';
+    HotReloadMessage(output + "(debug)");
+}
+
 struct ReloadRequests {
     static constexpr auto waiting_env = "LOBSTER_HOT_RELOAD_WAITING";
     static constexpr auto requested_env = "LOBSTER_HOT_RELOAD_REQUESTED";
@@ -82,19 +102,18 @@ struct ReloadRequests {
         _exit(1);  // Do not return to the old VM or throw through JIT frames.
     }
 
-    void Collect(int timeout, bool collect_signal) {
-        if (collect_signal && TakeReloadSignal()) requested = true;
-        if (evaluation) return;
+    // A handler returns true to stop reading. In particular, never take bytes belonging to
+    // the next command past :restart, :c, or a line queued for evaluation.
+    void ReadLines(int timeout, const auto &handle) {
         for (;;) {
             pollfd fd { input, POLLIN, 0 };
-            if (poll(&fd, 1, requested ? 0 : timeout) <= 0) return;
+            if (poll(&fd, 1, timeout) <= 0) return;
             if (terminal_input && tcgetpgrp(input) != getpgrp()) {
-                // Leave the terminal to the foreground job, without spinning in Wait.
-                if (!requested && timeout) poll(nullptr, 0, timeout);
+                // Leave the terminal to the foreground job, without spinning while waiting.
+                if (timeout) poll(nullptr, 0, timeout);
                 return;
             }
             timeout = 0;
-            // Do not read past :restart. Later commands must stay in the OS input queue.
             char c;
             auto n = read(input, &c, 1);
             if (n != 1) {
@@ -104,12 +123,7 @@ struct ReloadRequests {
             }
             if (c == '\n') {
                 auto complete = std::exchange(line, {});
-                if (complete == reload) requested = true;
-                else if (complete == restart) Restart(waiting);
-                else if (!waiting) {
-                    evaluation = std::move(complete);
-                    return;
-                }
+                if (handle(std::move(complete))) return;
             } else if (line != "#" || !waiting) {
                 line += c;
                 if (waiting && !reload.starts_with(line) && !restart.starts_with(line))
@@ -118,9 +132,27 @@ struct ReloadRequests {
         }
     }
 
+    void Collect(int timeout, bool collect_signal, bool debug_session) {
+        if (collect_signal && TakeReloadSignal()) requested = true;
+        if (evaluation) return;
+        ReadLines(requested ? 0 : timeout, [&](string complete) {
+            if (complete == reload) requested = true;
+            else if (complete == restart) Restart(waiting);
+            else if (!waiting) {
+                if (debug_session && DebugStoppedCommand(DebugCommandName(DebugTrim(complete)))) {
+                    DebugReply("debug error: not stopped");
+                } else {
+                    evaluation = std::move(complete);
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
     void Wait() {
         // SIGUSR1 stays blocked, so it does not interrupt poll.
-        do { Collect(50, true); } while (!requested);
+        do { Collect(50, true, false); } while (!requested);
         requested = false;
     }
 };
@@ -138,6 +170,8 @@ struct ReloadProgram {
     LString **constant_strings = nullptr;
     fun_base_t entry = nullptr;
     optional<size_t> evaluation;
+    // The main file line the evaluated line was compiled at.
+    int evaluation_line = 0;
 
     // The inserted statement is not part of the program's own statement sequence.
     size_t CodeOrdinal(size_t ordinal) const {
@@ -374,6 +408,7 @@ struct HotReloadSession {
     optional<ReloadProgram> candidate;
     size_t active = 0, plain = 0;
     bool evaluating = false;
+    optional<size_t> debug_frame = std::nullopt;
 
     size_t Resume(const VM &vm) const {
         return programs[active].ProgramOrdinal(vm.hot_reload_resume);
@@ -502,11 +537,12 @@ struct HotReloadSession {
             statements[ordinal + 1].main_start != opts.hot_reload_eval_end)
             return "a line must add exactly one statement before the running statement";
         next.evaluation = ordinal;
+        next.evaluation_line = 1 + (int)std::count(source.begin(), source.begin() + *start, '\n');
         return {};
     }
 
     bool Poll(VM &vm) {
-        requests.Collect(0, evaluating || !vm.hot_reload_pending);
+        requests.Collect(0, evaluating || !vm.hot_reload_pending, vm.vma.debug_session);
         // Let a nested loop return on a new request. Apply it only after evaluation ends.
         if (evaluating) return requests.requested || requests.evaluation.has_value();
         if (vm.hot_reload_pending) return true;
@@ -603,6 +639,178 @@ struct HotReloadSession {
         }
     }
 };
+
+static const VM::FunStack &DebugFrame(const VM &vm, size_t index) {
+    return vm.fun_id_stack[vm.fun_id_stack.size() - 1 - index];
+}
+
+// The frame's current statement: for a caller, the statement of its call.
+static Line DebugLine(const VM &vm, size_t index) {
+    if (!index) return vm.last;
+    auto &callee = DebugFrame(vm, index - 1);
+    return { callee.line, callee.fileidx };
+}
+
+static string DebugLocation(const VM &vm, size_t index) {
+    auto &meta = *vm.vma.meta;
+    Line loc = DebugLine(vm, index);
+    // The evaluated line was compiled into the main file before the running statement.
+    // The evaluated line itself reports the running statement's line.
+    auto &session = *vm.hot_reload_session;
+    if (session.evaluating && loc.fileidx == 0 &&
+        loc.line > session.programs[session.active].evaluation_line) {
+        loc.line--;
+    }
+    string_view file = vm.vma.programname;
+    if (loc.fileidx >= 0 && (size_t)loc.fileidx < meta.file_names.size()) {
+        file = meta.file_names[loc.fileidx];
+    }
+    return cat(file, ":", loc.line);
+}
+
+static string_view DebugFunction(const VM &vm, size_t index) {
+    auto &meta = *vm.vma.meta;
+    if (vm.fun_id_stack.empty()) return "program";
+    auto sf_idx = *DebugFrame(vm, index).funstartinfo;
+    return meta.function_names[meta.subfunctions_to_function[sf_idx]];
+}
+
+static string DebugLocals(VM &vm, size_t index) {
+    // Captured variables use a VM-wide slot, not the frame's own memory. A newer call
+    // can temporarily replace one, so the ordinary stack dump would show the wrong value.
+    set<const Value *> newer_slots;
+    for (size_t i = 0; i < index; i++) {
+        auto &frame = DebugFrame(vm, i);
+        vm.DumpStackFrame(frame.funstartinfo + 1, frame.locals,
+            [&](VM &, string_view_nt, const TypeInfo &, Value *x) { newer_slots.insert(x); });
+    }
+    auto &frame = DebugFrame(vm, index);
+    string output, error;
+    VM::DumperFun show = [&](VM &v, string_view_nt name, const TypeInfo &type, Value *x) {
+        if (!error.empty()) return;
+        if (newer_slots.count(x)) {
+            error = cat("debug error: local ", name, " is shadowed in a newer frame");
+            return;
+        }
+        append(output, name, " = ");
+        PrintPrefs prefs { 1, 20, true, -1 };
+        if (RTIsStruct(type.t)) v.StructToString(output, prefs, type, x);
+        else x->ToString(v, output, type, prefs);
+        output += '\n';
+    };
+    VM::DumperFun skip = [](VM &, string_view_nt, const TypeInfo &, Value *) {};
+    // The layout of VM::DumpStackFrame, followed by the debugger session's scope table:
+    // per slot of a local, the file and last line of its declaration, and the end of its scope.
+    auto fip = frame.funstartinfo + 1;
+    auto nargs = *fip++;
+    auto args = fip;
+    fip += nargs;
+    auto ndef = *fip++;
+    auto defs = fip;
+    auto scopes = defs + ndef;
+    // Parameters are always set.
+    int jl = 0;
+    for (int j = 0; j < nargs;) vm.DumpVar(frame.locals, args[j], j, jl, show);
+    // A local slot holds a value of an earlier activation of its scope, or a released
+    // reference, until its declaration runs. Read it only when the frame's current statement
+    // is after the declaration and in its scope. Omit it otherwise.
+    auto loc = DebugLine(vm, index);
+    for (int j = 0, jd = 0; j < ndef;) {
+        auto scope = scopes + j * 3;
+        bool set = scope[1] >= 0 && scope[0] == loc.fileidx && scope[1] < loc.line &&
+                   loc.line <= scope[2];
+        vm.DumpVar(frame.locals + jl, defs[j], j, jd, set ? show : skip);
+    }
+    return error.empty() ? output : error;
+}
+
+enum class DebugCommandAction { Continue, Quit, Reload, Restart };
+
+struct DebugCommandResult {
+    string output;
+    optional<DebugCommandAction> action = std::nullopt;
+};
+
+// Command handling does not read or write the channel or perform a session action.
+static DebugCommandResult HandleDebugCommand(string_view line, VM &vm, size_t &selected) {
+    line = DebugTrim(line);
+    auto command = DebugCommandName(line);
+    auto argument = DebugTrim(line.substr(command.size()));
+    if (command == ":frame") {
+        if (argument.empty()) return { "debug error: expected a frame number" };
+        std::errc error;
+        auto index = parse_int<size_t>(argument, 10, &error);
+        if (error != std::errc() || index >= vm.fun_id_stack.size()) {
+            return { "debug error: frame out of range" };
+        }
+        selected = index;
+        return {};
+    }
+    if (argument.empty()) {
+        if (command == ":bt") {
+            string output;
+            for (size_t i = 0; i < vm.fun_id_stack.size(); i++) {
+                append(output, "#", i, " ", DebugFunction(vm, i), " ", DebugLocation(vm, i), "\n");
+            }
+            return { std::move(output) };
+        }
+        if (command == ":locals") {
+            if (vm.fun_id_stack.empty()) return { "debug error: no frame" };
+            return { DebugLocals(vm, selected) };
+        }
+        if (command == ":c") return { {}, DebugCommandAction::Continue };
+        if (command == ":quit") return { {}, DebugCommandAction::Quit };
+        if (command == ReloadRequests::reload) return { "debug: reload requested",
+                                                         DebugCommandAction::Reload };
+        if (command == ReloadRequests::restart) return { {}, DebugCommandAction::Restart };
+    }
+    return { "debug error: not a debugger command" };
+}
+
+static DebugAction DebugContinue(DebugStopKind kind) {
+    return kind == DebugStopKind::Error ? DebugAction::Acknowledge : DebugAction::Continue;
+}
+
+static optional<DebugAction> ReadDebugInput(VM &vm, DebugStopKind kind, int timeout) {
+    auto &session = *vm.hot_reload_session;
+    auto &requests = session.requests;
+    optional<DebugAction> action;
+    if (requests.input >= 0) {
+        requests.ReadLines(timeout, [&](string line) {
+            auto result = HandleDebugCommand(line, vm, *session.debug_frame);
+            DebugReply(std::move(result.output));
+            if (result.action == DebugCommandAction::Reload) requests.requested = true;
+            if (result.action == DebugCommandAction::Restart) requests.Restart(requests.waiting);
+            if (result.action == DebugCommandAction::Continue) action = DebugContinue(kind);
+            if (result.action == DebugCommandAction::Quit) action = DebugAction::Quit;
+            return true;  // At most one response per window frame.
+        });
+    }
+    if (requests.input < 0) return DebugContinue(kind);
+    return action;
+}
+
+optional<DebugAction> DebugPoll(VM &vm, DebugStopKind kind) {
+    if (!vm.vma.debug_session || !vm.hot_reload_session || !vm.hot_reload_session->debug_frame) {
+        return std::nullopt;
+    }
+    return ReadDebugInput(vm, kind, 0);
+}
+
+DebugAction DebugSessionStop(VM &vm, string_view reason, DebugStopKind kind,
+                             DebuggerWindow window) {
+    DebugReply(cat("debug: stopped at ", DebugLocation(vm, 0), " in ", DebugFunction(vm, 0),
+                   " (", kind == DebugStopKind::Error ? "error: " : "",
+                   reason.substr(0, reason.find_first_of(string_view("\r\n\0", 3))), ")"));
+    auto &session = *vm.hot_reload_session;
+    if (session.requests.input < 0) return DebugContinue(kind);
+    session.debug_frame = 0;
+    auto action = window ? window(vm, reason, kind, false) : std::nullopt;
+    // Use the same timed foreground check as the hot reload wait loop.
+    while (!action) action = ReadDebugInput(vm, kind, 50);
+    session.debug_frame.reset();
+    return *action;
+}
 
 pair<string, iint> RunHotReload(NativeRegistry &nfr, string fn, const string &mainfile,
                                 bool parsedump, char *const argv[], vector<string> &&program_args,

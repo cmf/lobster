@@ -34,6 +34,8 @@ struct Parser {
     };
     vector<BlockScope> block_stack;
     int serializable_id_last = -1;
+    // In a debugger session: record Ident::scope_end, see RecordScopeEnds.
+    bool debug_scopes = false;
 
     Parser(NativeRegistry &natreg, Lex &lex, SymbolTable &st)
         : natreg(natreg), lex(lex), st(st) {}
@@ -230,6 +232,7 @@ struct Parser {
         ov.gbody = new Block(lex);
         ParseStatements(ov.gbody, T_ENDOFFILE);
         ImplicitReturn(ov);
+        RecordScopeEnds(ov.gbody);
         st.FunctionScopeCleanup(ov.gbody->Count());
         root = new Call(lex, sf);
     }
@@ -259,6 +262,27 @@ struct Parser {
             block->Add(new IntConstant(lex, 0));
         }
         CleanupStatements(block);
+    }
+
+    // The names of the scope about to be closed stop being visible after the last statement
+    // line of `body`, the part of the scope that follows their declarations. Record that line
+    // per name, in the name's own file (the top level has statements of imports).
+    void RecordScopeEnds(Node *body) {
+        if (!debug_scopes || !body) return;
+        map<int, int> ends;
+        body->Iterate([&](Node *n) {
+            if (auto b = Is<Block>(n)) {
+                for (auto c : b->children) {
+                    auto &end = ends.emplace(c->line.fileidx, -1).first->second;
+                    end = std::max(end, c->line.line);
+                }
+            }
+        });
+        for (auto i = st.scopelevels.back(); i < st.identstack.size(); i++) {
+            auto id = st.identstack[i];
+            auto it = ends.find(id->line.fileidx);
+            id->scope_end = it == ends.end() ? -1 : it->second;
+        }
     }
 
     void CleanupStatements(Block *list) {
@@ -1335,6 +1359,7 @@ struct Parser {
         }
         if (self_withtype) gudtstack.pop_back();
         if (name) namedfunctionstack.pop_back();
+        RecordScopeEnds(ov->gbody);
         st.FunctionScopeCleanup(ov->gbody ? ov->gbody->Count() : 0);
         return new FunRef(line, sf);
     }
@@ -2147,6 +2172,8 @@ struct Parser {
         st.BlockScopeStart();  // Just in case condition has a define.
         auto cond = ParseExpCond(list);
         auto thenp = ParseBlock(-1, false, allow_multi_assign);
+        // A name declared in the condition is visible in the then branch only.
+        RecordScopeEnds(thenp);
         st.BlockScopeCleanup();
         auto islf = IsNext(T_LINEFEED);
         if (IsNext(T_ELIF)) {
@@ -2240,6 +2267,7 @@ struct Parser {
             Expect(T_COLON);
         }
         ParseBody(block, -1, false);
+        RecordScopeEnds(block);
         st.BlockScopeCleanup();
         return block;
     }
@@ -2296,6 +2324,7 @@ struct Parser {
         }
         Expect(T_COLON);
         ParseBody(block, for_args, allow_multi_assign);
+        RecordScopeEnds(block);
         st.BlockScopeCleanup();
         return block;
     }

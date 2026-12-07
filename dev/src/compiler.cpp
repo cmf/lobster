@@ -339,6 +339,7 @@ string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
     Parser parser(nfr, lex, st);
     vector<optional<size_t>> statement_starts;
     if (opts.hot_reload_info) parser.hot_reload_starts = &statement_starts;
+    parser.debug_scopes = opts.hot_reload && opts.runtime_checks >= RUNTIME_DEBUGGER;
     parser.Parse();
     // Each pass recovers from its errors and collects them (see Lex::Report), and assumes
     // the ones before it had none.

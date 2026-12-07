@@ -80,6 +80,9 @@ struct Ident : Named {
     // typechecked their definition. Owned by the AST, so only valid during
     // typechecking.
     Node *toplevel_initializer = nullptr;
+    // In a debugger session: the last statement line, in the file of `line`, of the scope in
+    // which the parser makes this name visible (-1: unknown), see Parser::RecordScopeEnds.
+    int scope_end = -1;
 
     Ident(string_view _name, int _idx, size_t _sl, Line &_line)
         : Named(_name, _idx), scopelevel(_sl), line(_line) {}

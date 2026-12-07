@@ -16,6 +16,8 @@
 
 #include "lobster/vmops.h"
 
+#include "lobster/debugger.h"
+#include "lobster/hotreload.h"
 #include "lobster/lobsterreader.h"
 
 namespace lobster {
@@ -573,6 +575,46 @@ pair<string, const int *> VM::DumpStackFrameStart(const int *fip, int fileidx, i
     return { fname, fip };
 }
 
+static DebuggerWindow debugger_window = nullptr;
+
+void SetDebuggerWindow(DebuggerWindow window) {
+    debugger_window = window;
+}
+
+optional<DebugAction> DebugPoll(VM &, DebugStopKind) {
+    return std::nullopt;
+}
+
+DebugAction DebugStop(VM &vm, string_view reason, DebugStopKind kind) {
+    bool active = vm.vma.debug_session;
+    bool dump = kind == DebugStopKind::Error && vm.vma.runtime_checks >= RUNTIME_DEBUGGER_DUMP;
+    if (active) {
+        if (vm.is_worker) return DebugAction::Continue;
+        if (dump) vm.DumpStackTraceMemory(vm.errmsg);
+    }
+    if (debugger_window) {
+        if (auto action = debugger_window(vm, reason, kind, dump && !active)) return *action;
+    }
+    #if VM_JIT_MODE && !defined(_WIN32)
+        if (active) {
+            auto &meta = *vm.vma.meta;
+            string_view file = vm.vma.programname;
+            if (vm.last.fileidx >= 0 && (size_t)vm.last.fileidx < meta.file_names.size()) {
+                file = meta.file_names[vm.last.fileidx];
+            }
+            string_view function = "program";
+            if (!vm.fun_id_stack.empty()) {
+                auto sf_idx = *vm.fun_id_stack.back().funstartinfo;
+                function = meta.function_names[meta.subfunctions_to_function[sf_idx]];
+            }
+            HotReloadMessage(cat("debug: stopped at ", file, ":", vm.last.line, " in ", function,
+                                 " (", kind == DebugStopKind::Error ? "error: " : "",
+                                 reason.substr(0, reason.find_first_of("\r\n")), ")\n(debug)"));
+        }
+    #endif
+    return DebugAction::Continue;
+}
+
 // See also imbind.cpp:DumpStackTrace and VM::DumpStackTraceMemory()
 void VM::DumpStackTrace(string &sd, bool python_ordering) {
     if (fun_id_stack.empty()) {
@@ -711,10 +753,13 @@ Value VM::Error(string err) {
         ErrorBase(err);
     } else {
         ErrorBase(err);
+        if (vma.runtime_checks >= RUNTIME_DEBUGGER) {
+            if (DebugStop(*this, err, DebugStopKind::Error) == DebugAction::Quit) {
+                NormalExit("Program terminated by debugger");
+            }
+        }
         #if LOBSTER_ENGINE
-            if (vma.runtime_checks >= RUNTIME_DEBUGGER) {
-                BreakPoint(*this, errmsg, vma.runtime_checks >= RUNTIME_DEBUGGER_DUMP);
-            } else if (vma.runtime_checks >= RUNTIME_DEBUG_DUMP) {
+            else if (vma.runtime_checks >= RUNTIME_DEBUG_DUMP) {
                 DumpStackTraceMemory(err);
             }
         #endif

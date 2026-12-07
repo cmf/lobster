@@ -41,6 +41,8 @@ run_case() (
     set -- "$case_name.lobster" -- "$@"
     case "$mode" in
         hot) set -- --hot-reload "$@" ;;
+        debug) set -- --runtime-debugger "$@" ;;
+        hot-debug) set -- --hot-reload --runtime-debugger "$@" ;;
         hot-rcstats) set -- --hot-reload --rcstats "$@" ;;
         rcstats-hot) set -- --rcstats --hot-reload "$@" ;;
     esac
@@ -111,6 +113,69 @@ builtin_test() {
     done
     [ "$rejected" -eq 2 ]
 }
+
+breakpoint_test() (
+    dir="$tmp/reload-$1"
+    mkdir "$dir" || exit 1
+    case "$1" in
+        debug-always) stop='debug: stopped at breakpoint.lobster:4 in run (breakpoint())' ;;
+        debug-true) stop='debug: stopped at breakpoint.lobster:5 in run (breakpoint(cond))' ;;
+        debug-false) stop='' ;;
+        debug-frame) stop='debug: stopped at breakpoint.lobster:1 in helper (breakpoint())' ;;
+    esac
+    for mode in plain hot debug hot-debug; do
+        out="$dir/out.$mode"
+        run_case breakpoint "$out" "$mode" "$1" &&
+            printf '%s\n' continued | cmp - "$out" || exit 1
+        {
+            case "$mode" in
+                hot|hot-debug) printf 'hot reload: pid %s\n' "$(head -1 "$out.pid")" ;;
+            esac
+            if [ "$mode" = hot-debug ] && [ -n "$stop" ]; then
+                printf '%s\n' "$stop" '(debug)'
+            fi
+        } | cmp - "$out.err" || exit 1
+    done
+)
+
+# Engine binaries register a window hook, but these programs never open a main window.
+engine_debugger_test() (
+    dir="$tmp/reload-$1"
+    mkdir "$dir" && cd "$dir" || exit 1
+    output="$dir/out"
+    case "$1" in
+        engine-no-dump)
+            printf '%s\n' 'assert command_line_arguments().length' > main.lobster
+            launch "$bin" --runtime-debugger-dump main.lobster
+            status=0
+            finish || status=$?
+            [ "$status" -eq 1 ] &&
+                grep -Fq 'assertion failed:' "$output" &&
+                [ -z "$(find . -name 'crash_stack_trace_memory_dump_*.flex')" ] ;;
+        engine-worker-always|engine-worker-true)
+            case "$1" in
+                engine-worker-always) call='breakpoint()' ;;
+                engine-worker-true) call='breakpoint(true)' ;;
+            esac
+            cat > main.lobster <<EOF
+if is_worker_thread():
+    $call
+    print "worker continued"
+else:
+    start_worker_threads(1)
+    stop_worker_threads()
+    print "main finished"
+EOF
+            launch "$bin" main.lobster
+            finish && grep -Fxq 'main finished' "$output" &&
+                grep -Fq 'worker error: VM error (main.lobster): breakpoint: no main window for imgui' "$output" &&
+                ! grep -Fq 'worker continued' "$output" || exit 1
+            output="$dir/out.hot"
+            launch "$bin" --hot-reload --runtime-debugger main.lobster
+            finish && printf '%s\n' 'worker continued' 'main finished' | cmp - "$output" &&
+                printf 'hot reload: pid %s\n' "$pid" | cmp - "$output.err" ;;
+    esac
+)
 
 wait_line() {
     while ! grep -Fq -- "$2" "$1"; do
@@ -472,7 +537,11 @@ restart_test() (
         40) cp "$cases/40.lobster" main.lobster &&
             printf '%s\n' ':reload' ':restart' > commands || exit 1
             input=commands ;;
-        41|45) cp "$cases/41.lobster" main.lobster || exit 1 ;;
+        41|45|debug-error) cp "$cases/41.lobster" main.lobster || exit 1 ;;
+        debug-frame-error)
+            printf '%s\n' 'def fail_here(): assert false' > main.lobster &&
+                cat "$cases/41.lobster" >> main.lobster &&
+                change '    assert false' '    fail_here()' || exit 1 ;;
         42|44) printf '%s\n' 'var broken =' > main.lobster || exit 1 ;;
         43) cp "$cases/43.lobster" main.lobster || exit 1 ;;
         46|47) cp "$cases/46.lobster" main.lobster || exit 1 ;;
@@ -480,20 +549,26 @@ restart_test() (
     case "$n" in
         43|44|47) mkfifo commands || exit 1; input=commands ;;
     esac
-    launch "$bin" --hot-reload main.lobster -- original-argument
+    set -- --hot-reload main.lobster -- original-argument
+    case "$n" in
+        debug-*) set -- --runtime-debugger "$@" ;;
+    esac
+    launch "$bin" "$@"
     trap 'kill -KILL "$pid" 2>/dev/null || :; finish || :' EXIT
     case "$n" in
         43|44|47) exec 3>commands ;;
     esac
     case "$n" in
-        41|45)
+        41|45|debug-error|debug-frame-error)
             wait_line "$output" 'ready 42' || exit 1
-            if [ "$n" -eq 41 ]; then
+            if [ "$n" != 45 ]; then
                 wait_line "$output.err" "$waiting" &&
                     printf '%s\n' init 'ready 42' | cmp - "$output" || exit 1
             fi
+            if [ "$n" = debug-frame-error ]; then failing='    fail_here()'
+            else failing='    assert false'; fi
             change '    state += 1' '    print "fixed {state}"' &&
-                change '    assert false' '    pass()' && kill -USR1 "$pid" || exit 1 ;;
+                change "$failing" '    pass()' && kill -USR1 "$pid" || exit 1 ;;
         42|44)
             wait_line "$output.err" "$waiting" || exit 1
             if [ "$n" -eq 44 ]; then
@@ -524,10 +599,21 @@ restart_test() (
             [ "$(grep -Fxc "hot reload: pid $pid" "$output.err")" -eq 2 ] &&
             [ "$(grep -Fxc 'hot reload: reloaded' "$output.err")" -eq 1 ] &&
             ! grep -Fq "$waiting" "$output.err" ;;
-        41|45) printf '%s\n' init 'ready 42' init 'ready 42' 'fixed 42' | cmp - "$output" &&
+        41|45|debug-error|debug-frame-error)
+            printf '%s\n' init 'ready 42' init 'ready 42' 'fixed 42' | cmp - "$output" &&
             [ "$(grep -Fxc "hot reload: pid $pid" "$output.err")" -eq 2 ] &&
-            [ "$(grep -Fc 'assertion failed: false' "$output.err")" -eq 1 ] &&
-            [ "$(grep -Fxc "$waiting" "$output.err")" -eq 1 ] ;;
+            [ "$(grep -Fxc "$waiting" "$output.err")" -eq 1 ] || exit 1
+            case "$n" in
+                debug-*)
+                    if [ "$n" = debug-frame-error ]; then loc='1 in fail_here'
+                    else loc='11 in run'; fi
+                    grep -E '^debug: stopped|^\(debug\)$' "$output.err" > "$dir/debug.err"
+                    printf '%s\n' \
+                        "debug: stopped at main.lobster:$loc (error: assertion failed: false)" \
+                        '(debug)' | cmp - "$dir/debug.err" ;;
+                *) [ "$(grep -Fc 'assertion failed: false' "$output.err")" -eq 1 ] &&
+                    ! grep -Eq '^debug: stopped|^\(debug\)$' "$output.err" ;;
+            esac ;;
         42|44) expected=1; [ "$n" -ne 44 ] || expected=2
             printf '%s\n' fixed | cmp - "$output" &&
                 [ "$(grep -Fc 'hot reload compile error:' "$output.err")" -eq "$expected" ] &&
@@ -760,11 +846,20 @@ else
     echo 'SKIP: terminal tests (python3 not available)'
 fi
 
+# The regular driver expects an engine-off binary. Use --engine for the legacy window cases.
+if [ "${2:-}" = --engine ]; then
+    tests='engine-no-dump engine-worker-always engine-worker-true'
+else
+    tests="state builtin $(seq 1 123) $terminal_tests debug-always debug-true debug-false
+           debug-error debug-frame debug-frame-error"
+fi
 passed=0 failed=0
-for test in state builtin $(seq 1 123) $terminal_tests; do
+for test in $tests; do
     case "$test" in
         state|builtin) set -- "${test}_test" ;;
-        4[0-7]) set -- restart_test "$test" ;;
+        debug-always|debug-true|debug-false|debug-frame) set -- breakpoint_test "$test" ;;
+        4[0-7]|debug-error|debug-frame-error) set -- restart_test "$test" ;;
+        engine-*) set -- engine_debugger_test "$test" ;;
         4[89]|5[0-9]|79|88|99|115) set -- evaluation_test "$test" ;;
         11[7-9]|12[0-3]) set -- vector_storage_test "$test" ;;
         tty-*) set -- terminal_test "$test" ;;

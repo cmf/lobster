@@ -383,7 +383,7 @@ string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
     // Optimizer is not optional, must always run, since TypeChecker and CodeGen
     // rely on it culling const if-thens and other things.
     auto owns_borrows = opts.hot_reload && tc.OwnTopLevelBorrows(*AssertIs<Call>(parser.root)->sf);
-    Optimizer opt(st, tc, opts.runtime_checks);
+    Optimizer opt(st, tc, opts);
     SpecializationStats(st, filenames);
     if (parsedump) *parsedump = parser.DumpAll(true);
     auto src_hash = lex.HashAll();

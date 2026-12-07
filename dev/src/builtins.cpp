@@ -15,6 +15,7 @@
 #include "lobster/stdafx.h"
 
 #include "lobster/natreg.h"
+#include "lobster/debugger.h"
 
 #include "lobster/wfc.h"
 
@@ -1464,6 +1465,24 @@ BUILTIN(set_output_level, "level", "I", "",
 (VM &, iint x) {
     // Do "min", so we can override even lower from command-line.
     min_output_level = std::min(min_output_level, (OutputType)(int)x);
+}
+
+static void BreakPoint(VM &vm, string_view reason) {
+    if (DebugStop(vm, reason, DebugStopKind::Breakpoint) == DebugAction::Quit) {
+        vm.NormalExit("Program terminated by debugger");
+    }
+}
+
+BUILTIN_OVERLOAD(breakpoint_conditional, "breakpoint", "condition", "I", "",
+    "stops in the debugger when the condition is true.")
+(VM &vm, iint c) {
+    if (c != 0) BreakPoint(vm, "breakpoint(cond)");
+}
+
+BUILTIN_OVERLOAD(breakpoint_always, "breakpoint", "", "", "",
+    "stops in the debugger.")
+(VM &vm) {
+    BreakPoint(vm, "breakpoint()");
 }
 
 BUILTIN(set_exit_code, "code", "I", "",

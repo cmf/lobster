@@ -646,7 +646,8 @@ pair<string, iint> RunHotReload(NativeRegistry &nfr, string fn, const string &ma
     auto args = VMArgs {
         nfr, string(fn), program.meta, std::move(program_args), program.vtables,
         program.object_decs, program.constant_strings, program.entry, ropts.dump_leaks,
-        copts.runtime_checks, ropts.stack_trace_python_ordering, copts.jit_options, 1024
+        copts.runtime_checks, ropts.stack_trace_python_ordering, copts.jit_options, 1024,
+        copts.runtime_checks >= RUNTIME_DEBUGGER
     };
     // The VM goes away before its modules do, because objects may hold old JIT strings.
     HotReloadSession session { fn, copts, args.meta->specidents.size() + args.spare_globals,

@@ -1121,6 +1121,8 @@ struct VMArgs {
     bool stack_trace_python_ordering = false;
     JitOptions jit_options;
     size_t spare_globals = 0;
+    // Workers inherit this mode, not the session pointer.
+    bool debug_session = false;
 };
 
 struct Line {

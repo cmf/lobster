@@ -24,7 +24,7 @@ struct Optimizer {
     // Functions reading each variable from an enclosing scope. Both tables belong only to
     // this pass; specialization and variable indices are stable throughout optimization.
     vector<int> freevar_reads;
-    int runtime_checks;
+    bool keep_frames;
     size_t always_inline = 32;
     size_t never_inline = 256;
 
@@ -38,9 +38,10 @@ struct Optimizer {
         }
     }
 
-    Optimizer(SymbolTable &_st, TypeChecker &_tc, int runtime_checks)
+    Optimizer(SymbolTable &_st, TypeChecker &_tc, const CompileOptions &opts)
         : st(_st), tc(_tc), node_counts(st.subfunctiontable.size()),
-          freevar_reads(st.specidents.size()), runtime_checks(runtime_checks) {
+          freevar_reads(st.specidents.size()),
+          keep_frames(opts.hot_reload && opts.runtime_checks >= RUNTIME_DEBUGGER) {
         // Keep the existing order, including untypechecked specializations before live ones.
         // Inlining unlinks specializations (and can erase an overload), but the symbol table
         // owns the SubFunctions until compilation ends, so this worklist stays valid.
@@ -51,7 +52,7 @@ struct Optimizer {
                     functions.push_back(sf);
                     for (auto &fv : sf->freevars) freevar_reads[fv.sid->idx]++;
                 }
-        if (runtime_checks >= RUNTIME_DEBUG) {
+        if (opts.runtime_checks >= RUNTIME_DEBUG) {
             // User wants to see useful stack-traces, only inline the tiniest of functions.
             always_inline = 4;
             never_inline = 8;
@@ -240,6 +241,7 @@ Node *IsType::Optimize(Optimizer &opt) {
 
 Node *Call::Optimize(Optimizer &opt) {
     Node::Optimize(opt);
+    if (opt.keep_frames) return this;
     assert(sf->numcallers > 0);
     auto parent = opt.sfstack.back();
     // FIXME: Reduce these requirements where possible.

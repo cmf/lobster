@@ -20,6 +20,7 @@
 #include "lobster/stdafx.h"
 
 #include "lobster/natreg.h"
+#include "lobster/debugger.h"
 
 #include "lobster/lobsterreader.h"
 
@@ -899,19 +900,31 @@ void DumpStackTrace(VM &vm) {
     }
 }
 
-string BreakPoint(VM &vm, string_view reason, bool also_flex_dump) {
-    // Init just in case it wasn't already.
-    // NOTE: this inits on main window first.
+optional<DebugAction> RunDebuggerWindow(VM &vm, string_view reason, DebugStopKind kind,
+                                        bool also_flex_dump) {
+    auto unavailable = [&](string err) -> optional<DebugAction> {
+        // Keep the old breakpoint error outside a text-debug session.
+        if (kind == DebugStopKind::Breakpoint && !vm.vma.debug_session) {
+            vm.Error(std::move(err));
+        }
+        return std::nullopt;
+    };
+
+    // Init on the main window first, in case the program has not already done so.
     if (!IMGUIInit(0, false, 3.0f, 1.0f)) {
-        // FIXME: we could make this work without a main window, but I guess if we're running
-        // in console its good to stay there?
-        return "breakpoint: no main window for imgui";
+        return unavailable("breakpoint: no main window for imgui");
     }
 
     auto cursor_was_on = SDLCursor(true);
-
     auto err = SDLDebuggerWindow();
-    if (!err.empty()) return "Couldn\'t create debugger: " + err;
+    if (!err.empty()) {
+        if (vm.vma.debug_session) SDLCursor(cursor_was_on);
+        return unavailable("Couldn\'t create debugger: " + err);
+    }
+
+    if (kind == DebugStopKind::Error) reason = vm.errmsg;
+    else if (reason == "breakpoint()") reason = "Breakpoint hit!";
+    else if (reason == "breakpoint(cond)") reason = "Conditional breakpoint hit!";
 
     auto existing_context = ImGui::GetCurrentContext();
     // FIXME: this is supposed to be able to share the font atlas with the other context,
@@ -932,6 +945,13 @@ string BreakPoint(VM &vm, string_view reason, bool also_flex_dump) {
     for (;;) {
         quit = SDLDebuggerFrame();
         if (quit) break;
+        if (vm.vma.debug_session && !cont) {
+            if (auto action = DebugPoll(vm, kind)) {
+                quit = *action == DebugAction::Quit;
+                if (quit) break;
+                cont = 1;
+            }
+        }
 
         ClearFrameBuffer(float4(0.5f, 0.5f, 0.5f, 1.0f));
 
@@ -1001,11 +1021,11 @@ string BreakPoint(VM &vm, string_view reason, bool also_flex_dump) {
 
     SDLDebuggerOff();
 
-    if (quit) vm.NormalExit("Program terminated by debugger");
+    if (quit) return DebugAction::Quit;
 
     SDLCursor(cursor_was_on);
 
-    return "";
+    return kind == DebugStopKind::Error ? DebugAction::Acknowledge : DebugAction::Continue;
 }
 
 void LinkCallback(ImGui::MarkdownLinkCallbackData data_) {
@@ -2562,24 +2582,6 @@ BUILTIN(get_style_param_slow, "name,vals", "SF]", "",
 BuiltinGroup imguidebug_builtins;
 #define BUILTIN_GROUP imguidebug_builtins
 #define BUILTIN_SYM(name) builtin_##name
-
-BUILTIN_OVERLOAD(breakpoint_conditional, "breakpoint", "condition", "I", "",
-    "stops the program in the debugger if passed true."
-    " debugger needs --runtime-stack-trace on, and im.init() to have run.")
-(VM &vm, iint c) {
-    if ((c != 0)) {
-        auto err = BreakPoint(vm, "Conditional breakpoint hit!", false);
-        if (!err.empty()) vm.Error(err);
-    }
-}
-
-BUILTIN_OVERLOAD(breakpoint_always, "breakpoint", "", "", "",
-    "stops the program in the debugger always."
-    " debugger needs --runtime-stack-trace on, and im.init() to have run.")
-(VM &vm) {
-    auto err = BreakPoint(vm, "Breakpoint hit!", false);
-    if (!err.empty()) vm.Error(err);
-}
 
 BUILTIN(write_debug_dump, "", "", "",
     "writes a .flex file at this point. "

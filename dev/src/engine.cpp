@@ -17,6 +17,7 @@
 #include "lobster/stdafx.h"
 
 #include "lobster/compiler.h"  // For RegisterBuiltin().
+#include "lobster/debugger.h"
 
 #include "lobster/sdlinterface.h"
 
@@ -55,10 +56,13 @@ extern BuiltinGroup vr_builtins;
 extern BuiltinGroup steam_builtins;
 extern BuiltinGroup imgui_builtins;
 extern BuiltinGroup imguidebug_builtins;
+extern optional<DebugAction> RunDebuggerWindow(VM &vm, string_view reason, DebugStopKind kind,
+                                               bool also_flex_dump);
 
 namespace lobster {
 
 FileLoader EnginePreInit(NativeRegistry &nfr) {
+    SetDebuggerWindow(RunDebuggerWindow);
     RegisterBuiltin(nfr, "gl", "graphics", graphics_builtins);
     RegisterBuiltin(nfr, "gl", "font", font_builtins);
     RegisterBuiltin(nfr, "", "sound", sound_builtins);

@@ -44,6 +44,8 @@ struct CodeGenFunctions : virtual CodeGenBase {
     // In a debugger session, per slot of f_defs: the file and last line of its declaration
     // and the last statement line of its scope (a line of -1: unknown), see DebugLocals.
     vector<int> f_def_scopes;
+    // After the scope table, one borrowed-reference bit per argument and local slot.
+    vector<int> f_debug_borrows;
     // The line of the statement being generated, see Generate(const Block &).
     Line debug_stat_line { -1, -1 };
     vector<int> ownedvars;
@@ -277,6 +279,9 @@ struct CodeGenFunctions : virtual CodeGenBase {
                 assert(f_def_scopes.size() == f_defs.size() * 3);
                 funstarttables.insert(funstarttables.end(), f_def_scopes.begin(),
                                       f_def_scopes.end());
+                assert(f_debug_borrows.size() == f_args.size() + f_defs.size());
+                funstarttables.insert(funstarttables.end(), f_debug_borrows.begin(),
+                                      f_debug_borrows.end());
             }
         }
         for (int i = 0; i < (int)f_keeps.size(); i++) {
@@ -469,6 +474,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
         f_names_used.clear();
         f_arg_places.clear();
         f_ret_types = ReturnTypes(sf);
+        f_debug_borrows.clear();
         auto emitvars = [&](const vector<Arg> &v, vector<int> &f_ad) {
             f_ad.clear();
             for (auto &arg : v) {
@@ -476,6 +482,10 @@ struct CodeGenFunctions : virtual CodeGenBase {
                     continue;
                 }
                 auto n = ValWidth(arg.sid->type);
+                if (debug_session) {
+                    f_debug_borrows.insert(f_debug_borrows.end(), n,
+                        IsRefNil(arg.sid->type->t) && IsBorrow(arg.sid->lt));
+                }
                 for (int i = 0; i < n; i++) {
                     auto varidx = arg.sid->Idx() + i;
                     f_ad.push_back(varidx);

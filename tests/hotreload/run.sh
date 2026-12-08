@@ -852,7 +852,17 @@ if command -v python3 >/dev/null 2>&1; then
     debugger_tests='dbg-stack dbg-captured dbg-reload dbg-restart dbg-error-continue
                     dbg-error-reload dbg-error-quit dbg-evaluation dbg-eof dbg-scope-loop
                     dbg-scope-frames dbg-scope-error dbg-scope-iflet dbg-scope-iflet-freed
-                    dbg-scope-constructs dbg-scope-predecl dbg-eval-lines dbg-eval-error'
+                    dbg-scope-constructs dbg-scope-predecl dbg-eval-lines dbg-eval-error
+                    dbg-paths dbg-borrowed dbg-path-local-names dbg-path-namespace dbg-path-nilable
+                    dbg-path-qualified-captured dbg-path-qualified-local
+                    dbg-path-qualified-token dbg-path-qualified-scope dbg-path-qualified-non-slot
+                    dbg-path-static-late dbg-path-static-early dbg-path-static-scopes dbg-path-top-later
+                    dbg-path-declarations dbg-path-qualified-declared-local
+                    dbg-path-nested-static dbg-path-nested-local dbg-path-deep-qualified
+                    dbg-path-nested-bindings dbg-path-nested-namespace
+                    dbg-path-namespace-index dbg-path-namespace-field
+                    dbg-path-namespace-indices dbg-path-namespace-nested-field
+                    dbg-path-static-types dbg-set-enum-flags dbg-set-finite-float'
 else
     echo 'SKIP: terminal and debugger tests (python3 not available)'
 fi

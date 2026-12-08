@@ -360,6 +360,17 @@ string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
         auto error = HotReloadInfoBuilder{ *opts.hot_reload_info }.RecordParsed(
             st, lex, statement_starts);
         if (!error.empty()) return error;
+        if (parser.debug_scopes) {
+            auto &info = *opts.hot_reload_info;
+            info.debug_names = std::move(parser.debug_names);
+            for (auto ns : lex.namespaces) info.debug_namespaces.emplace(ns);
+            for (auto [i, names] : enumerate(parser.debug_statement_names))
+                info.statements[i].debug_names = names;
+            for (auto id : st.identtable)
+                if (id->scopelevel == 1 && !parser.debug_statics.count(id->idx) &&
+                    id->name.find('.') != string_view::npos)
+                    info.debug_qualified_globals.emplace(id->name);
+        }
     }
     DeclChecker dc(st, nfr);
     dc.Check();
@@ -395,6 +406,17 @@ string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
         if (!HotReloadInfoBuilder{ *opts.hot_reload_info }.RecordGenerated(
                 st, cg, *sf->sbody, tc.hot_reload_promotions))
             return "hot reload cannot match parsed and generated top-level statements";
+        if (parser.debug_scopes) {
+            auto &info = *opts.hot_reload_info;
+            info.debug_root = sf->idx;
+            info.debug_function_names.resize(st.subfunctiontable.size(), -1);
+            for (auto fn : st.subfunctiontable) {
+                if (!fn->overload) continue;
+                auto names = parser.debug_function_names.find(fn->overload->sf);
+                if (names != parser.debug_function_names.end())
+                    info.debug_function_names[fn->idx] = names->second;
+            }
+        }
     }
     if (owns_borrows) {
         for (auto &[idx, nf] : cg.natives_used) {

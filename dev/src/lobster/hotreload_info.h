@@ -276,7 +276,8 @@ struct HotReloadInfoBuilder {
                     entry.variables.push_back({ sid->id->name, std::move(type), sid->Idx(),
                                                 ValWidth(sid->type),
                                                 Is<DefaultVal>(def->child) != nullptr,
-                                                std::move(enums) });
+                                                std::move(enums),
+                                                cg.debug_session ? sid->id->idx : -1 });
                 }
             }
             executable.push_back(std::move(entry));

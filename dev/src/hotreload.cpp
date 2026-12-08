@@ -61,7 +61,8 @@ static string_view DebugCommandName(string_view line) {
 }
 
 static bool DebugStoppedCommand(string_view command) {
-    return command == ":bt" || command == ":frame" || command == ":locals" || command == ":c";
+    return command == ":bt" || command == ":frame" || command == ":locals" || command == ":c" ||
+           command == ":p" || command == ":set";
 }
 
 static void DebugReply(string output = {}) {
@@ -675,9 +676,9 @@ static string_view DebugFunction(const VM &vm, size_t index) {
     return meta.function_names[meta.subfunctions_to_function[sf_idx]];
 }
 
-static string DebugLocals(VM &vm, size_t index) {
-    // Captured variables use a VM-wide slot, not the frame's own memory. A newer call
-    // can temporarily replace one, so the ordinary stack dump would show the wrong value.
+// Visit only initialized, in-scope slots. A visitor can refuse a slot without reading it.
+static void DebugVisibleVars(VM &vm, size_t index, const auto &visit) {
+    // A newer activation can replace the VM-wide slots of captured variables.
     set<const Value *> newer_slots;
     for (size_t i = 0; i < index; i++) {
         auto &frame = DebugFrame(vm, i);
@@ -685,22 +686,6 @@ static string DebugLocals(VM &vm, size_t index) {
             [&](VM &, string_view_nt, const TypeInfo &, Value *x) { newer_slots.insert(x); });
     }
     auto &frame = DebugFrame(vm, index);
-    string output, error;
-    VM::DumperFun show = [&](VM &v, string_view_nt name, const TypeInfo &type, Value *x) {
-        if (!error.empty()) return;
-        if (newer_slots.count(x)) {
-            error = cat("debug error: local ", name, " is shadowed in a newer frame");
-            return;
-        }
-        append(output, name, " = ");
-        PrintPrefs prefs { 1, 20, true, -1 };
-        if (RTIsStruct(type.t)) v.StructToString(output, prefs, type, x);
-        else x->ToString(v, output, type, prefs);
-        output += '\n';
-    };
-    VM::DumperFun skip = [](VM &, string_view_nt, const TypeInfo &, Value *) {};
-    // The layout of VM::DumpStackFrame, followed by the debugger session's scope table:
-    // per slot of a local, the file and last line of its declaration, and the end of its scope.
     auto fip = frame.funstartinfo + 1;
     auto nargs = *fip++;
     auto args = fip;
@@ -708,20 +693,380 @@ static string DebugLocals(VM &vm, size_t index) {
     auto ndef = *fip++;
     auto defs = fip;
     auto scopes = defs + ndef;
+    auto borrowed = scopes + ndef * 3;
+    auto dump = [&](Value *locals, int slot, int &j, int &jl, bool visible, bool borrow) {
+        vm.DumpVar(locals, slot, j, jl, [&](VM &, string_view_nt name, const TypeInfo &type,
+                                           Value *x) {
+            if (visible) visit(name.sv, type, x, borrow, newer_slots.count(x) != 0,
+                               vm.vma.meta->specidents[slot].global != 0);
+        });
+    };
     // Parameters are always set.
     int jl = 0;
-    for (int j = 0; j < nargs;) vm.DumpVar(frame.locals, args[j], j, jl, show);
-    // A local slot holds a value of an earlier activation of its scope, or a released
-    // reference, until its declaration runs. Read it only when the frame's current statement
-    // is after the declaration and in its scope. Omit it otherwise.
+    for (int j = 0; j < nargs;) dump(frame.locals, args[j], j, jl, true, borrowed[j]);
+    // This slot can still hold a value from an earlier activation of the scope.
     auto loc = DebugLine(vm, index);
     for (int j = 0, jd = 0; j < ndef;) {
         auto scope = scopes + j * 3;
-        bool set = scope[1] >= 0 && scope[0] == loc.fileidx && scope[1] < loc.line &&
-                   loc.line <= scope[2];
-        vm.DumpVar(frame.locals + jl, defs[j], j, jd, set ? show : skip);
+        bool visible = scope[1] >= 0 && scope[0] == loc.fileidx && scope[1] < loc.line &&
+                       loc.line <= scope[2];
+        dump(jl ? frame.locals + jl : frame.locals, defs[j], j, jd, visible, borrowed[nargs + j]);
     }
+}
+
+static void DebugPrintValue(VM &vm, string &out, const TypeInfo &type, const void *slots,
+                            PrintPrefs prefs) {
+    if (RTIsStruct(type.t)) vm.StructToString(out, prefs, type, slots);
+    else LoadSlot(slots, 0).ToString(vm, out, type, prefs);
+}
+
+static string DebugLocals(VM &vm, size_t index) {
+    string output, error;
+    DebugVisibleVars(vm, index, [&](string_view name, const TypeInfo &type, Value *x,
+                                    bool borrowed, bool shadowed, bool) {
+        if (!error.empty()) return;
+        if (shadowed && !borrowed) {
+            error = cat("debug error: local ", name, " is shadowed in a newer frame");
+            return;
+        }
+        append(output, name, " = ");
+        if (borrowed) output += "<borrowed>";
+        else DebugPrintValue(vm, output, type, x, { 1, 20, true, -1 });
+        output += '\n';
+    });
     return error.empty() ? output : error;
+}
+
+static string_view DebugIdentifier(string_view &path) {
+    auto letter = [](unsigned char c) { return isalpha(c) || c == '_' || c >= 0x80; };
+    if (path.empty() || !letter(path.front())) return {};
+    size_t n = 1;
+    while (n < path.size() && (letter(path[n]) || isdigit((unsigned char)path[n]))) n++;
+    auto name = path.substr(0, n);
+    path.remove_prefix(n);
+    return name;
+}
+
+// The lexer can join a namespace and the next identifier while walking fields.
+// The path starts after the resolved name. Use the full namespace set for its fields.
+static string_view DebugPathNamespace(string_view path, const HotReloadInfo &info) {
+    string_view run;
+    while (!path.empty()) {
+        if (path.starts_with('[')) {
+            auto end = path.find(']');
+            if (end == path.npos) break;
+            path.remove_prefix(end + 1);
+            run = {};
+        } else if (path.starts_with('.')) {
+            path.remove_prefix(1);
+            if (run.empty()) run = path;
+            auto segment = DebugIdentifier(path);
+            if (segment.empty()) break;
+            if (!path.starts_with('.')) continue;
+            if (info.debug_namespaces.count(segment)) return segment;
+            auto prefix = run.substr(0, run.size() - path.size());
+            if (prefix != segment && info.debug_namespaces.count(prefix)) return prefix;
+        } else {
+            break;
+        }
+    }
+    return {};
+}
+
+struct DebugSlot {
+    void *slots = nullptr;
+    const TypeInfo *type = nullptr;  // The declared type of this path, not the backing type.
+    optional<FieldInfo> packed;
+    const TypeInfo *storage_type = nullptr;  // Set when a step gives the backing type separately.
+};
+
+static string DebugResolvePathStart(VM &vm, size_t index, string_view &path, DebugSlot &slot) {
+    auto full_path = path;
+    auto name = DebugIdentifier(path);
+    if (name.empty()) return "expected a path";
+    auto &session = *vm.hot_reload_session;
+    auto &info = session.programs[session.active].info;
+    const HotReloadInfo::DebugNames *function = nullptr, *scope = nullptr;
+    if (!vm.fun_id_stack.empty()) {
+        auto sf = *DebugFrame(vm, index).funstartinfo;
+        if (sf >= 0 && (size_t)sf < info.debug_function_names.size()) {
+            auto fn_names = info.debug_function_names[sf];
+            if (fn_names >= 0) function = &info.debug_names[fn_names];
+            auto stmt_names = fn_names;
+            if (sf == info.debug_root) {
+                stmt_names = (size_t)vm.hot_reload_resume < info.statements.size()
+                                 ? info.statements[vm.hot_reload_resume].debug_names : -1;
+            }
+            if (stmt_names >= 0) scope = &info.debug_names[stmt_names];
+        }
+    }
+    if (!function || !scope) return "name is not available in this frame";
+    using Kind = HotReloadInfo::DebugNameKind;
+    auto &declarations = function->declarations;
+    auto declared = [&](string_view token) {
+        auto it = declarations.find(token);
+        if (!scope->current_namespace.empty() && token.find('.') == token.npos) {
+            // The parser can resolve a bare token to an explicitly qualified local.
+            auto qualified = declarations.find(cat(scope->current_namespace, ".", token));
+            if (qualified != declarations.end() &&
+                (it == declarations.end() || qualified->second >= it->second)) return qualified;
+        }
+        return it;
+    };
+    auto non_slot = [&](string_view token) {
+        auto it = declared(token);
+        return scope->non_slots.count(token) ||
+               (it != declarations.end() && it->second == Kind::NonSlot);
+    };
+    auto non_slot_error = [&](string_view token) {
+        return cat("name ", token, " can refer to a value without a variable slot");
+    };
+    // Refuse a declaration prefix followed by a qualified global or namespace prefix.
+    // This check includes the entire program, independent of what the lexer would join here.
+    string_view declaration_prefix, declaration_kind;
+    auto prefix = name, token = name;
+    for (auto rest = path; rest.starts_with('.');) {
+        if (declaration_prefix.empty()) {
+            auto decl = declared(prefix);
+            auto bound = scope->bindings.find(prefix);
+            if (non_slot(prefix)) declaration_kind = "non-slot";
+            else if ((decl != declarations.end() && decl->second == Kind::Local) ||
+                     (bound != scope->bindings.end() && bound->second < 0))
+                declaration_kind = "local";
+            else if (decl != declarations.end()) declaration_kind = "global";
+            if (!declaration_kind.empty()) declaration_prefix = prefix;
+        }
+        // As in Lex, consume another segment only when the token is a known namespace here.
+        bool join = token.size() == prefix.size() && scope->namespaces.count(token);
+        rest.remove_prefix(1);
+        if (DebugIdentifier(rest).empty()) break;
+        prefix = full_path.substr(0, full_path.size() - rest.size());
+        if (!declaration_prefix.empty()) {
+            if (info.debug_qualified_globals.count(prefix))
+                return cat(declaration_kind, " name ", declaration_prefix,
+                           " collides with global ", prefix);
+            if (info.debug_namespaces.count(prefix))
+                return cat(declaration_kind, " name ", declaration_prefix,
+                           " collides with namespace ", prefix);
+        }
+        if (join) token = prefix;
+    }
+
+    auto binding = scope->bindings.find(name);
+    if (token == name) {
+        if (non_slot(name)) return non_slot_error(name);
+        auto declaration = declared(name);
+        auto kind = declaration == declarations.end() ? optional<Kind>{} : declaration->second;
+        bool local = kind == Kind::Local || (binding != scope->bindings.end() && binding->second < 0);
+        if (local) {
+            string_view local_error;
+            auto local_name = kind == Kind::Local ? string_view(declaration->first) : name;
+            DebugVisibleVars(vm, index, [&](string_view spelling, const TypeInfo &type, Value *x,
+                                            bool borrowed, bool shadowed, bool global) {
+                if (global || spelling != local_name) return;
+                if (borrowed) local_error = "borrowed local";
+                else if (shadowed) local_error = "local is shadowed in a newer frame";
+                else slot = { x, &type, {} };
+            });
+            if (!local_error.empty()) return string(local_error);
+            if (!slot.type) return cat("local ", name, " is not available here");
+            return {};
+        }
+        if (binding == scope->bindings.end()) {
+            if (kind == Kind::Global) return cat("global ", name, " is not available here");
+            return "unknown name";
+        }
+    } else {
+        if (non_slot(token)) return non_slot_error(token);
+        binding = scope->bindings.find(token);
+        if (binding == scope->bindings.end() || binding->second < 0)
+            return cat("qualified name ", token, " is not available here");
+        path = full_path.substr(token.size());
+    }
+
+    // Only completed definitions of the declaration the parser selected own live global slots.
+    for (int i = 0; i < vm.hot_reload_resume; i++) {
+        for (auto &var : info.statements[i].variables) {
+            if (!var.predeclaration && var.debug_ident == binding->second) {
+                slot = { vm.fvars_ptr + var.slot, &vm.GetVarTypeInfo(var.slot), {} };
+                return {};
+            }
+        }
+    }
+    return cat("global ", token, " is not available here");
+}
+
+// A vector view can change an element's static type without changing its slots.
+// Require the type checker's representation-preserving conversions before using the view.
+static bool DebugTypeFits(VM &vm, const TypeInfo *type, const TypeInfo *storage) {
+    while (type != storage) {
+        if (type->t != storage->t) return false;
+        if (type->t == RTT_VECTOR) {
+            type = &vm.GetTypeInfo(type->subt);
+            storage = &vm.GetTypeInfo(storage->subt);
+        } else if (RTIsUDT(type->t)) {
+            if (RTIsStruct(type->t)) {
+                if (type->len != storage->len || type->family_root != storage->family_root)
+                    return false;
+                if (!type->IsFamilyStruct()) {
+                    // An ordinary struct view must have the same inline layout.
+                    for (int i = 0; i < type->len; i++) {
+                        auto &a = type->elemtypes[i];
+                        auto &b = storage->elemtypes[i];
+                        if (a.type != b.type || a.parent != b.parent || a.packed != b.packed)
+                            return false;
+                    }
+                }
+            }
+            for (auto base = storage;; base = &vm.GetTypeInfo(base->superclass)) {
+                if (base->structidx == type->structidx) return true;
+                if (base->superclass < 0) return false;
+            }
+        } else if (type->t == RTT_INT) {
+            return storage->enumidx == type->enumidx || (type->enumidx == -1 && !storage->IsTypeId());
+        } else {
+            // These reference types have the same representation when nilable.
+            return type->t == RTT_STRING || type->t == RTT_RESOURCE;
+        }
+    }
+    return true;
+}
+
+static optional<FieldInfo> DebugField(VM &vm, const TypeInfo &type, string_view name) {
+    optional<FieldInfo> member;
+    iint i = 0;
+    vm.ForEachField(type, [&](const FieldInfo &f) {
+        if (vm.LookupField(type.structidx, i++) == name) member = f;
+    });
+    return member;
+}
+
+static string DebugResolvePath(VM &vm, size_t index, string_view path, DebugSlot &slot) {
+    if (auto error = DebugResolvePathStart(vm, index, path, slot); !error.empty()) return error;
+    auto &session = *vm.hot_reload_session;
+    auto &info = session.programs[session.active].info;
+    if (auto ns = DebugPathNamespace(path, info); !ns.empty())
+        return cat("path is ambiguous with namespace ", ns);
+    while (!path.empty()) {
+        if (path.front() == '.') {
+            path.remove_prefix(1);
+            auto field = DebugIdentifier(path);
+            if (field.empty()) return "expected a field name";
+            auto type = slot.type;
+            if (!RTIsUDT(type->t)) return "expected a class or struct";
+            auto storage = slot.storage_type ? slot.storage_type : type;
+            void *fields = slot.slots;
+            if (type->t == RTT_CLASS) {
+                auto object = LoadSlot(fields, 0).ovalnil();
+                if (!object) return "nil reference";
+                storage = &object->ti(vm);
+                fields = object->FieldSlots();
+            } else if (type->IsFamilyStruct()) {
+                storage = &vm.FamilyDynType(*storage, fields);
+            }
+            auto member = DebugField(vm, *type, field);
+            if (!member) return "unknown field";
+            if (!DebugTypeFits(vm, type, storage)) return "field type does not match storage";
+            auto actual = type == storage ? member : DebugField(vm, *storage, field);
+            auto &ft = vm.GetTypeInfo(member->type);
+            if (!actual || member->slot != actual->slot || member->bits != actual->bits ||
+                member->bitoff != actual->bitoff || member->isfloat != actual->isfloat ||
+                !DebugTypeFits(vm, &ft, &vm.GetTypeInfo(actual->type)))
+                return "field type does not match storage";
+            slot = member->bits ? DebugSlot{ fields, &ft, member }
+                                : DebugSlot{ const_cast<void *>(SubSlots(fields, member->slot)),
+                                             &ft, {}, &vm.GetTypeInfo(actual->type) };
+        } else if (path.front() == '[') {
+            auto end = path.find(']');
+            if (end == string_view::npos) return "expected a closing bracket";
+            auto text = DebugTrim(path.substr(1, end - 1));
+            std::errc ec;
+            auto i = text.empty() ? 0 : parse_int<iint>(text, 10, &ec);
+            if (text.empty() || ec != std::errc()) return "expected an integer index";
+            if (slot.type->t != RTT_VECTOR) return "expected a vector";
+            auto vector = LoadSlot(slot.slots, 0).vvalnil();
+            if (!vector) return "nil reference";
+            auto &et = vm.GetTypeInfo(slot.type->subt);
+            if (!DebugTypeFits(vm, slot.type, &vector->ti(vm)) ||
+                vector->width != (RTIsStruct(et.t) ? et.len : 1))
+                return "element type does not match storage";
+            if (i < 0 || i >= vector->len) return "index out of range";
+            slot = { vector->AtSt(i), &et, {}, &vector->ElemType(vm) };
+            path.remove_prefix(end + 1);
+        } else {
+            return "invalid path";
+        }
+    }
+    return {};
+}
+
+static string DebugPath(VM &vm, size_t index, string_view path, bool write) {
+    string_view literal;
+    if (write) {
+        auto equal = path.find('=');
+        if (equal == string_view::npos) return "debug error: expected PATH = VALUE";
+        literal = DebugTrim(path.substr(equal + 1));
+        path = DebugTrim(path.substr(0, equal));
+        if (literal.empty()) return "debug error: expected a value";
+    }
+    DebugSlot slot;
+    if (auto error = DebugResolvePath(vm, index, path, slot); !error.empty())
+        return cat("debug error: ", error);
+    auto &type = *slot.type;
+    if (write) {
+        if (slot.packed || type.IsTypeId() || (type.t != RTT_INT && type.t != RTT_FLOAT))
+            return "debug error: expected a scalar slot";
+        if (type.t == RTT_INT) {
+            std::errc ec;
+            auto n = parse_int<iint>(literal, 10, &ec);
+            if (type.enumidx >= 0) {
+                if (ec != std::errc()) {
+                    auto value = vm.LookupEnum(literal, type.enumidx);
+                    if (!value) return "debug error: expected an enum value";
+                    n = *value;
+                } else if (!vm.vma.meta->enums[type.enumidx].flags &&
+                           !vm.EnumValueValid(n, type.enumidx)) {
+                    return "debug error: expected an enum value";
+                }
+            } else if (ec != std::errc()) {
+                return "debug error: expected an int";
+            }
+            StoreSlot(slot.slots, 0, Value(n));
+        } else {
+            if (literal.find_first_of(".eE") == string_view::npos ||
+                literal.find_first_not_of("+-0123456789.eE") != string_view::npos)
+                return "debug error: expected a float";
+            string text(literal);
+            char *end;
+            auto n = strtod(text.c_str(), &end);
+            if (end != text.c_str() + text.size() || !std::isfinite(n))
+                return "debug error: expected a float";
+            StoreSlot(slot.slots, 0, Value(n));
+        }
+        return {};
+    }
+    string output;
+    auto prefs = vm.programprintprefs;
+    if (prefs.depth < 0 || prefs.depth > 10 || prefs.budget < 0 || prefs.budget > 100000)
+        return "debug error: print settings exceed debugger limits";
+    auto field = slot.packed ? LoadField(slot.slots, *slot.packed) : Value(0);
+    auto slots = slot.packed ? &field : slot.slots;
+    if (type.is_nil && !LoadSlot(slots, 0).refnil()) return "nil\n";
+    // ToString already uses the live reference's type. Only non-string values need
+    // the same second conversion that print applies to their string representation.
+    DebugPrintValue(vm, output, type, slots, prefs);
+    if (type.t != RTT_STRING) {
+        auto text = std::move(output);
+        output.clear();
+        auto truncated = text.size() > (size_t)prefs.budget;
+        auto view = string_view(text).substr(0, (size_t)prefs.budget);
+        if (prefs.quoted) EscapeAndQuote(view, output);
+        else output = view;
+        if (truncated) output += "..";
+    }
+    if (output.find('\0') != string::npos) return "debug error: value contains a null byte";
+    output += '\n';
+    return output;
 }
 
 enum class DebugCommandAction { Continue, Quit, Reload, Restart };
@@ -746,6 +1091,8 @@ static DebugCommandResult HandleDebugCommand(string_view line, VM &vm, size_t &s
         selected = index;
         return {};
     }
+    if (command == ":p" || command == ":set")
+        return { DebugPath(vm, selected, argument, command == ":set") };
     if (argument.empty()) {
         if (command == ":bt") {
             string output;

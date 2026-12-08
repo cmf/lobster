@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "lobster/hotreload.h"
+
 namespace lobster {
 
 struct Parser {
@@ -34,8 +36,83 @@ struct Parser {
     };
     vector<BlockScope> block_stack;
     int serializable_id_last = -1;
-    // In a debugger session: record Ident::scope_end, see RecordScopeEnds.
+    // In a debugger session, preserve source names before any lowering or optimization.
     bool debug_scopes = false;
+    vector<HotReloadInfo::DebugNames> debug_names;
+    map<const SubFunction *, int> debug_function_names;
+    vector<int> debug_statement_names;
+    set<int> debug_statics;
+    using DebugNameKind = HotReloadInfo::DebugNameKind;
+
+    void RecordDebugName(string_view name, DebugNameKind kind, SubFunction *owner = nullptr) {
+        if (!debug_scopes) return;
+        if (!owner) owner = st.defsubfunctionstack.back();
+        auto &declarations = debug_names[debug_function_names.at(owner)].declarations;
+        auto [it, added] = declarations.try_emplace(string(name), kind);
+        // A name introduced without a slot can hide a variable of the same name.
+        if (!added) it->second = std::max(it->second, kind);
+    }
+
+    Ident *DeclareVariable(string_view name, bool islocal, bool withtype) {
+        auto id = st.LookupDef(name, islocal, withtype);
+        RecordDebugName(name, st.scopelevels.size() == 1 ? DebugNameKind::Global
+                                                         : DebugNameKind::Local);
+        return id;
+    }
+
+    Ident *DeclareStatic(string_view name) {
+        auto id = st.LookupDefStatic(name);
+        if (debug_scopes) {
+            debug_statics.insert(id->idx);
+            RecordDebugName(name, DebugNameKind::NonSlot);
+        }
+        return id;
+    }
+
+    void BringFieldsIntoScope(GUDT *gudt, Ident *id, SubFunction *sf, const FieldPath &derefs = {}) {
+        st.AddWithStruct(gudt, id, sf, derefs);
+        if (debug_scopes && gudt)
+            for (auto &field : gudt->fields) RecordDebugName(field.id->name, DebugNameKind::NonSlot);
+    }
+
+    HotReloadInfo::DebugNames DebugBindings() {
+        HotReloadInfo::DebugNames names;
+        names.current_namespace = st.current_namespace;
+        for (auto ns : lex.namespaces) names.namespaces.emplace(ns);
+        auto prefix = cat(st.current_namespace, ".");
+        auto bare_name = [&](string_view name) {
+            if (!st.current_namespace.empty() && name.starts_with(prefix))
+                name.remove_prefix(prefix.size());
+            return name.find('.') == name.npos ? name : string_view{};
+        };
+        auto record = [&](string_view name, const Ident &id) {
+            // Keep the declaration identity even if it has no usable runtime slot.
+            if (debug_statics.count(id.idx)) names.non_slots.emplace(name);
+            else names.bindings.emplace(name, id.scopelevel == 1 ? id.idx : -1);
+        };
+        for (auto &[spelling, id] : st.idents) {
+            // A token that includes a dot is looked up exactly, without implicit qualification.
+            if (spelling.find('.') != spelling.npos) record(spelling, *id);
+            auto name = bare_name(spelling);
+            if (!name.empty()) record(name, **st.FindNS(st.idents, name));
+        }
+        // A name can denote an enum member or an explicit free variable instead.
+        for (auto &entry : st.enumvals) {
+            names.non_slots.emplace(entry.first);
+            auto name = bare_name(entry.first);
+            if (!name.empty()) names.non_slots.emplace(name);
+        }
+        for (auto f : namedfunctionstack)
+            for (auto fv : f->overloads.back()->freevardecls) names.non_slots.emplace(fv->name);
+        for (auto &entry : st.withstack) {
+            if (!entry.alias.empty()) names.non_slots.emplace(entry.alias);
+            else for (auto &field : entry.gudt->fields) names.non_slots.insert(field.id->name);
+        }
+        for (auto &[name, functions] : st.functions)
+            if (!functions.empty() && functions.back()->scopelevel > 2)
+                names.non_slots.emplace(name);
+        return names;
+    }
 
     Parser(NativeRegistry &natreg, Lex &lex, SymbolTable &st)
         : natreg(natreg), lex(lex), st(st) {}
@@ -227,6 +304,10 @@ struct Parser {
         f.overloads.emplace_back(new Overload { lex, false });
         auto &ov = *f.overloads[0];
         sf->SetParent(f, ov);
+        if (debug_scopes) {
+            debug_function_names[sf] = (int)debug_names.size();
+            debug_names.emplace_back();
+        }
         f.anonymous = true;
         lex.Include("stdtype.lobster", false);
         ov.gbody = new Block(lex);
@@ -335,6 +416,16 @@ struct Parser {
         ParseTopExpImpl(list, isprivate);
         // An import may already have recorded the first statement in the included file.
         hot_reload_starts->resize(list->children.size(), start);
+        if (debug_scopes && debug_statement_names.size() < list->children.size()) {
+            auto names = DebugBindings();
+            // The preceding statement commonly has the same bindings.
+            auto previous = debug_statement_names.empty() ? -1 : debug_statement_names.back();
+            if (previous < 0 || debug_names[previous] != names) {
+                previous = (int)debug_names.size();
+                debug_names.push_back(std::move(names));
+            }
+            debug_statement_names.resize(list->children.size(), previous);
+        }
     }
 
     void ParseTopExpImpl(Block *list, bool isprivate) {
@@ -487,6 +578,7 @@ struct Parser {
                                 cur = val.i;
                         }
                         auto ev = st.EnumValLookup(evname, true);
+                        RecordDebugName(evname, DebugNameKind::NonSlot);
                         ev->isprivate = isprivate;
                         ev->val = cur;
                         ev->e = def;
@@ -551,7 +643,7 @@ struct Parser {
                     // requiring a function, which I suppose is useful?
                     Error("static must be used in a nested scope");
                 }
-                auto id = st.LookupDefStatic(idname);
+                auto id = DeclareStatic(idname);
                 id->isprivate = true;
                 UnTypeRef type = (UnType *)nullptr;
                 if (IsNext(T_COLON)) {
@@ -575,7 +667,7 @@ struct Parser {
                 if (frame) {
                     // Create int var to store frame count.
                     // FIXME: this var is user accessible.. though that's a benign bug :)
-                    auto cid = st.LookupDefStatic(idname + "_frame_count");
+                    auto cid = DeclareStatic(idname + "_frame_count");
                     cid->isprivate = true;
                     cid->giventype = { type_int };
                     cid->Assign(lex);
@@ -629,6 +721,7 @@ struct Parser {
                     // Create int field to store frame count.
                     auto fname = gudt->fields.back().id->name;
                     auto &fcsfield = st.FieldDecl(fname + "_frame_count", gudt);
+                    RecordDebugName(fcsfield.name, DebugNameKind::NonSlot);
                     gudt->fields.push_back(
                         Field(&fcsfield, { type_int }, new IntConstant(lex, 0), true, false, lex));
                     SymbolTable::WithStackElem *wse = nullptr;
@@ -698,7 +791,7 @@ struct Parser {
                 lex.Next();
                 type = ParseType(withtype);
             }
-            auto id = st.LookupDef(idname, true, withtype);
+            auto id = DeclareVariable(idname, true, withtype);
             if (id->predeclaration) {
                 if (iscond)
                     Error("can\'t define pre-declaration in condition");
@@ -798,6 +891,7 @@ struct Parser {
     void ParseField(GUDT *gudt, bool member_private, bool local_member) {
         ExpectId();
         auto &sfield = st.FieldDecl(lastid, gudt);
+        if (local_member) RecordDebugName(sfield.name, DebugNameKind::NonSlot);
         UnTypeRef type = (UnType *)nullptr;
         int bits = 0;
         if (IsNext(T_COLON)) {
@@ -1167,6 +1261,10 @@ struct Parser {
         bool in_class = !!self;
         auto sf = st.FunctionScopeStart();
         auto ov = new Overload{ lex, isprivate };
+        if (debug_scopes) {
+            debug_function_names[sf] = (int)debug_names.size();
+            debug_names.push_back(DebugBindings());
+        }
         if (name) {
             // Parse generic params if any.
             // TODO: can this be extended to non-named functions syntactically?
@@ -1192,10 +1290,10 @@ struct Parser {
         if (self) {
             nargs++;
             self_withtype = true;
-            auto id = st.LookupDef("this", false, true);
+            auto id = DeclareVariable("this", false, true);
             auto atype = &self->unspecialized_type;
             ov->givenargs.push_back({ atype });
-            st.AddWithStruct(GetGUDTAny(atype), id, sf);
+            BringFieldsIntoScope(GetGUDTAny(atype), id, sf);
             id->cursid->withtype = true;
         }
         node_small_vector default_args;
@@ -1204,11 +1302,11 @@ struct Parser {
                 ExpectId();
                 nargs++;
                 bool withtype = lex.token == T_TYPEIN;
-                auto id = st.LookupDef(lastid, false, withtype);
+                auto id = DeclareVariable(lastid, false, withtype);
                 if (parens && (lex.token == T_COLON || withtype)) {
                     lex.Next();
                     auto atype = ParseType(withtype, nullptr);
-                    if (withtype) st.AddWithStruct(GetGUDTAny(atype), id, sf);
+                    if (withtype) BringFieldsIntoScope(GetGUDTAny(atype), id, sf);
                     if (nargs == 1 && (atype->t == V_UUDT || IsUDT(atype->t))) {
                         self = GetGUDTAny(atype);
                         self_withtype = withtype;
@@ -1232,6 +1330,9 @@ struct Parser {
         }
         if (parens) ExpectClosing(T_RIGHTPAREN);
         auto &f = name ? st.FunctionDecl(*name, nargs) : st.CreateFunction("");
+        if (debug_scopes && name && f.scopelevel > 2)
+            RecordDebugName(*name, DebugNameKind::NonSlot,
+                            st.defsubfunctionstack[st.defsubfunctionstack.size() - 2]);
         auto nf = natreg.FindNative(f.name);
         if (nf && nf->args.size() >= nargs) {
             // TODO: could allow less args if we check nf's default args.
@@ -1286,6 +1387,7 @@ struct Parser {
                     type = ParseType(false);
                 }
                 ov->freevardecls.push_back(new ExplicitFreeVar { id, type });
+                RecordDebugName(id, DebugNameKind::NonSlot);
                 if (!IsNext(T_COMMA)) break;
             }
             ExpectClosing(T_RIGHTBRACKET);
@@ -2238,7 +2340,7 @@ struct Parser {
             } else {
                 auto sf = st.defsubfunctionstack.back();
                 if (withtype) {
-                    st.AddWithStruct(&udt->g, id, sf, derefs);
+                    BringFieldsIntoScope(&udt->g, id, sf, derefs);
                 } else {
                     auto &fields = udt->g.fields;
                     for (auto [i, name] : enumerate(patvars)) {
@@ -2254,6 +2356,7 @@ struct Parser {
                             break;
                         }
                         st.AddPatternVar(name, &udt->g, fields[i].id, id, sf, derefs);
+                        RecordDebugName(name, DebugNameKind::NonSlot);
                     }
                 }
             }
@@ -2305,14 +2408,14 @@ struct Parser {
             for (;;) {
                 ExpectId();
                 bool withtype = lex.token == T_TYPEIN;
-                auto id = st.LookupDef(lastid, true, withtype);
+                auto id = DeclareVariable(lastid, true, withtype);
                 id->loop_var = true;
                 UnTypeRef type = (UnType *)nullptr;
                 if (parens && (lex.token == T_COLON || withtype)) {
                     lex.Next();
                     type = ParseType(withtype, nullptr);
                     if (withtype) {
-                        st.AddWithStruct(GetGUDTAny(type), id, st.defsubfunctionstack.back());
+                        BringFieldsIntoScope(GetGUDTAny(type), id, st.defsubfunctionstack.back());
                     }
                 }
                 id->cursid->withtype = withtype;
@@ -2457,7 +2560,7 @@ struct Parser {
             auto sf = st.defsubfunctionstack.back();
             if (!id || id->cursid->sf_def != sf) {
                 if (bs.for_nargs >= 0) {
-                    id = st.LookupDef(idname, true, false);
+                    id = DeclareVariable(idname, true, false);
                     // One of an enclosing function (an error LookupDef reported) is used as is.
                     if (id->cursid->sf_def != sf) return new IdentRef(lex, id->cursid);
                     if (bs.for_nargs > 0) {
@@ -2468,7 +2571,7 @@ struct Parser {
                     ForLoopVar(bs.implicits, id->cursid, type, bs.block->children);
                     bs.implicits++;
                 } else {
-                    id = st.LookupDef(idname, false, false);
+                    id = DeclareVariable(idname, false, false);
                     if (id->cursid->sf_def != sf) return new IdentRef(lex, id->cursid);
                     if (st.defsubfunctionstack.size() <= 1)
                         Error("cannot add implicit argument ", Q(idname), " to top level");

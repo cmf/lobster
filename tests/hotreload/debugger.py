@@ -99,7 +99,7 @@ parent(9)
         assert not OUT.read_text()
         s.reply(":bt", "#0 leaf main.lobster:9\n#1 parent main.lobster:15\n"
                        "#2 __top_level_expression main.lobster:19\n")
-        s.reply(":locals", 'p = Pair{9, 2.5}\ntext = "hi\\nthere"\nobj = Outer{[..]}\n')
+        s.reply(":locals", 'p = Pair{9, 2.5}\ntext = <borrowed>\nobj = Outer{[..]}\n')
         s.reply(":frame 1")
         s.reply(":frame 100000000000000000000", "debug error: frame out of range\n")
         s.reply(":frame 0junk", "debug error: frame out of range\n")
@@ -127,6 +127,8 @@ recurse(2)
         s.reply(":locals", 'n = 0\ncaptured = "0"\n')
         s.reply(":frame 1")
         s.reply(":locals", "debug error: local captured is shadowed in a newer frame\n")
+        s.reply(":p captured", "debug error: local is shadowed in a newer frame\n")
+        s.reply(":set captured = 4", "debug error: local is shadowed in a newer frame\n")
         s.reply(":c")
         s.exit("0\n1\n2\n")
 
@@ -271,6 +273,8 @@ run(5)
         s.reply(":c")
         s.stopped("11 in run")
         s.reply(":locals", "start = 5\nv = []\ni = 1\n")
+        s.reply(":p s", "debug error: local s is not available here\n")
+        s.reply(":set p.a = 900", "debug error: local p is not available here\n")
         s.reply(":c")
         s.stopped("21 in run")
         s.reply(":locals", "start = 5\nv = []\n")
@@ -346,7 +350,7 @@ if let top = opt[0]:
 breakpoint()
 ''') as s:
         s.stopped("6 in run")
-        s.reply(":locals", "v = [Box{1}, nil]\ni = 0\none = Box{1}\n")
+        s.reply(":locals", "v = [Box{1}, nil]\ni = 0\none = <borrowed>\n")
         s.reply(":c")
         s.stopped("10 in run")
         s.reply(":locals", "v = [Box{1}, nil]\ni = 0\n")
@@ -361,7 +365,7 @@ breakpoint()
         s.reply(":locals", "v = [Box{1}, nil]\n")
         s.reply(":c")
         s.stopped("15 in __top_level_expression")
-        s.reply(":locals", "top = Box{5}\n")
+        s.reply(":locals", "top = <borrowed>\n")
         s.reply(":c")
         s.stopped("17 in __top_level_expression")
         s.reply(":locals")
@@ -402,19 +406,19 @@ def run(v:[Box?], k:int):
 run([Box { 1 }, Box { 2 }], 3)
 ''') as s:
         s.stopped("12 in run")
-        s.reply(":locals", "v = [Box{1}, Box{2}]\nk = 3\ntwo = Box{2}\ne = Box{1}\ni = 0\n")
+        s.reply(":locals", "v = <borrowed>\nk = 3\ntwo = <borrowed>\ne = <borrowed>\ni = 0\n")
         s.reply(":c")
         s.stopped("12 in run")
         s.reply(":c")
         s.stopped("19 in run")
-        s.reply(":locals", "v = [Box{1}, Box{2}]\nk = 3\ntwo = Box{2}\na = 3\nb = 4\n")
+        s.reply(":locals", "v = <borrowed>\nk = 3\ntwo = <borrowed>\na = 3\nb = 4\n")
         s.reply(":c")
         s.stopped("25 in function4")
         s.reply(":locals", "x = 1\n")
         s.reply(":c")
         s.stopped("27 in run")
-        s.reply(":locals", "v = [Box{1}, Box{2}]\nk = 3\ntwo = Box{2}\na = 3\nb = 4\n"
-                            "three = Box{1}\n")
+        s.reply(":locals", "v = <borrowed>\nk = 3\ntwo = <borrowed>\na = 3\nb = 4\n"
+                            "three = <borrowed>\n")
         s.reply(":c")
         s.exit("1\n0\n2\n1\n1\n2\n10\n")
 
@@ -439,7 +443,7 @@ let vec:[Box?] = [Box { 1, "one" + string(1) }, Box { 2, "two" + string(2) }]
 run(vec, Holder { vec })
 ''') as s:
         s.stopped("11 in run")
-        s.reply(":locals", "a = []\nh = Holder{[]}\n")
+        s.reply(":locals", "a = <borrowed>\nh = Holder{[]}\n")
         s.reply(":c")
         s.exit("1\n0\n")
 
@@ -464,6 +468,8 @@ print label + string(n)
 ''') as s:
         s.stopped("4 in __top_level_expression")
         s.reply(":locals")
+        s.reply(":p n", "debug error: global n is not available here\n")
+        s.reply(":set n = 17", "debug error: global n is not available here\n")
         s.reply(":c")
         s.stopped("3 in stop_here")
         s.reply(":frame 1")
@@ -539,6 +545,955 @@ def eval_error(binary):
         s.reply(":quit")
         s.expect_err("Program terminated by debugger\n")
         s.exit("ready\n", 1)
+
+
+PATH_SOURCE = '''enum Shade:
+    light
+    dark
+struct Point:
+    x:int
+    y:float
+struct Entry:
+    coords:Point
+    state:Shade
+class World:
+    grid:[[Entry]]
+    label:string
+    missing:World? = nil
+    packed:int<8> = -5
+    neighbor:int<8> = 6
+let world = World { [[Entry { Point { 7, 2.5 }, light }]], "garden" }
+var total = 6
+
+def stop(): breakpoint()
+def run(n:int):
+    let local = Point { n + 1, 1.25 }
+    var count = n + 2
+    var ready = false
+    if n == 0: ready = true
+    print n
+    print local
+    print local.y
+    print count
+    print ready
+    print world.grid[0][0]
+    print world.grid[0][0].coords.x
+    print world.grid[0][0].state
+    print world.label
+    print world.packed
+    print total
+    stop()
+    count++
+    total++
+    print n
+    print local
+    print count
+    print ready
+    print world.grid[0][0]
+    print world.label
+    print world.packed
+    print world.neighbor
+    print total
+run(9)
+'''
+
+
+def paths(binary):
+    with Session(binary, PATH_SOURCE) as s:
+        s.stopped("19 in stop")
+        s.reply(":p world.label", "garden\n")
+        s.reply(":p total", "6\n")
+        s.reply(":set total = 17")
+        s.reply(":frame 1")
+        paths = ["n", "local", "local.y", "count", "ready", "world.grid[0][0]",
+                 "world.grid[0][0].coords.x", "world.grid[0][0].state", "world.label",
+                 "world.packed"]
+        before = ["9", "Point{10, 1.25}", "1.25", "11", "false", "Entry{Point{7, 2.5}, light}",
+                  "7", "light", "garden", "-5"]
+        for path, value in zip(paths, before):
+            s.reply(f":p {path}", value + "\n")
+        for path, value in [("n", "12"), ("local.y", "-3.5"), ("count", "8"),
+                            ("world.grid[0][0].coords.x", "88"), ("ready", "true"),
+                            ("world.grid[0][0].state", "dark")]:
+            s.reply(f":set {path} = {value}")
+            s.reply(f":p {path}", value + "\n")
+        s.reply(":set world.grid[0][0].state = 0")
+        s.reply(":p world.grid[0][0].state", "light\n")
+        for command, error in [
+            (":p world.unknown", "unknown field"),
+            (":p world.missing.label", "nil reference"),
+            (":p world.grid[2]", "index out of range"),
+            (":p world.grid[-1]", "index out of range"),
+            (":p world.grid[9999999999999999999999]", "expected an integer index"),
+            (":p world.grid[0", "expected a closing bracket"),
+            (":p world.grid[0][0].coords()", "invalid path"),
+            (":set world.label = 4", "expected a scalar slot"),
+            (":set world.grid[0] = 4", "expected a scalar slot"),
+            (":set world.missing = nil", "expected a scalar slot"),
+            (":set world.packed = 7", "expected a scalar slot"),
+            (":set local = 4", "expected a scalar slot"),
+            (":set n = 3.25", "expected an int"),
+            (":set n = 9223372036854775808", "expected an int"),
+            (":set local.y = 7", "expected a float"),
+            (":set ready = 3", "expected an enum value"),
+            (":set world.grid[0][0].state = unknown", "expected an enum value"),
+        ]:
+            s.reply(command, f"debug error: {error}\n")
+        s.reply(":c")
+        # The first prints match :p exactly. The final prints prove the writes reached
+        # live storage, refused writes left it unchanged, and VM exit reports no leaks.
+        s.exit("\n".join(before + ["6", "12", "Point{10, -3.5}", "9", "true",
+                                    "Entry{Point{88, 2.5}, light}", "garden", "-5", "6", "18", ""]))
+
+
+def borrowed(binary):
+    # The vector used to own the borrowed Box; do not read it after the pop.
+    with Session(binary, '''class Box:
+    n:int
+    name:string
+class Holder:
+    v:[Box]
+def run(v:[Box], holder:Holder, one:Box, owned:Box, k:int):
+    let local = v[0]
+    print local.n + one.n
+    holder.v.pop()
+    holder.v.pop()
+    owned = Box { owned.n + 1, "safe" }
+    breakpoint()
+    print v.length + owned.n + k
+let vec = [Box { 1, "one" + string(1) }, Box { 2, "two" + string(2) }]
+run(vec, Holder { vec }, vec[0], Box { 3, "owned" }, 7)
+''') as s:
+        s.stopped("12 in run")
+        s.reply(":locals", 'v = <borrowed>\nholder = <borrowed>\none = <borrowed>\n'
+                            'owned = Box{4, "safe"}\nk = 7\nlocal = <borrowed>\n')
+        s.reply(":p one", "debug error: borrowed local\n")
+        s.reply(":p local.name", "debug error: borrowed local\n")
+        s.reply(":set local.n = 4", "debug error: borrowed local\n")
+        s.reply(":p owned.name", "safe\n")
+        s.reply(":p k", "7\n")
+        s.reply(":c")
+        s.exit("2\n11\n")
+
+
+def path_local_names(binary):
+    with Session(binary, '''import match
+
+def run(n:int):
+    let score = 11
+    breakpoint()
+    if n:
+        breakpoint()
+        var count = n + 1
+        breakpoint()
+        count++
+        print count
+    breakpoint()
+    let i = 7
+    print score + i
+var score = 99
+var count = 42
+run(1)
+score++
+count++
+print score
+print count
+''') as s:
+        s.stopped("5 in run")
+        for name in ("score", "count", "i"):
+            unavailable = f"debug error: local {name} is not available here\n"
+            s.reply(f":p {name}", unavailable)
+            s.reply(f":set {name} = 7", unavailable)
+        s.reply(":p absent", "debug error: unknown name\n")
+        s.reply(":c")
+        s.stopped("7 in run")
+        s.reply(":p count", "debug error: local count is not available here\n")
+        s.reply(":c")
+        s.stopped("9 in run")
+        s.reply(":p count", "2\n")
+        s.reply(":set count = 7")
+        s.reply(":c")
+        s.stopped("12 in run")
+        s.reply(":set count = 7", "debug error: local count is not available here\n")
+        s.reply(":c")
+        s.exit("8\n18\n100\n43\n")
+
+
+def path_namespace(binary):
+    Path("part.lobster").write_text('''namespace part
+var score = 32
+private var secret = 71
+
+def earlier():
+    breakpoint()
+    print fallback
+var fallback = 91
+
+var token = 40
+token++
+enum Choice:
+    token = 9
+
+def inspect():
+    breakpoint()
+    score++
+    secret++
+    print score
+    print secret
+    print token
+''')
+    with Session(binary, '''var fallback = 15
+import .part
+var score = 11
+var secret = 21
+part.inspect()
+part.earlier()
+breakpoint()
+score++
+secret++
+fallback++
+part.fallback++
+print score
+print secret
+''') as s:
+        s.expect_err("debug: stopped at part.lobster:16 in part.inspect (breakpoint())\n" + PROMPT)
+        s.reply(":p score", "32\n")
+        s.reply(":p secret", "71\n")
+        refused = "debug error: name token can refer to a value without a variable slot\n"
+        s.reply(":p token", refused)
+        s.reply(":set token = 1", refused)
+        s.reply(":p part.score", "32\n")
+        s.reply(":set part.score = 51")
+        s.reply(":p part.score", "51\n")
+        s.reply(":frame 1")
+        s.reply(":p score", "11\n")
+        s.reply(":p secret", "21\n")
+        s.reply(":p part.score", "51\n")
+        s.reply(":c")
+        s.expect_err("debug: stopped at part.lobster:6 in part.earlier (breakpoint())\n" + PROMPT)
+        s.reply(":p fallback", "15\n")
+        unavailable = "debug error: qualified name part.fallback is not available here\n"
+        check_paths_refused(s, unavailable, "part.fallback")
+        s.reply(":c")
+        s.stopped("7 in __top_level_expression")
+        s.reply(":p part.score", "52\n")
+        s.reply(":p part.secret", "debug error: qualified name part.secret is not available here\n")
+        s.reply(":c")
+        s.exit("52\n72\npart.token\n15\n12\n22\n")
+
+
+
+def check_paths_refused(session, response, *paths):
+    for path in paths:
+        session.reply(f":p {path}", response)
+        session.reply(f":set {path} = 77", response)
+
+
+def path_qualified_captured(binary):
+    with Session(binary, '''class Box:
+    score:int
+
+def outer(n:int):
+    let part = [Box { n }]
+    def inner():
+        breakpoint()
+        print part[0].score
+    inner()
+namespace part
+var score = 32
+namespace
+outer(11)
+part.score++
+print part.score
+''') as s:
+        s.stopped("7 in inner")
+        unavailable = "debug error: local part is not available here\n"
+        check_paths_refused(s, unavailable, "part", "part[0].score")
+        check_paths_refused(s, "debug error: local name part collides with global part.score\n",
+                            "part.score")
+        s.reply(":frame 1")
+        s.reply(":p part[0].score", "11\n")
+        s.reply(":set part[0].score = 61")
+        s.reply(":c")
+        s.exit("61\n33\n")
+
+
+def path_qualified_local(binary):
+    # In this order, the compiler reads the field of the local `part`.
+    with Session(binary, '''class Box:
+    score:int
+
+def run(n:int):
+    let part = Box { n }
+    breakpoint()
+    print part.score
+namespace part
+var score = 32
+namespace
+run(11)
+part.score++
+print part.score
+''') as s:
+        s.stopped("6 in run")
+        check_paths_refused(s, "debug error: local name part collides with global part.score\n",
+                            "part.score")
+        s.reply(":c")
+        s.exit("11\n33\n")
+
+    # Without a collision or a known namespace prefix, this is an ordinary field.
+    with Session(binary, '''struct Box:
+    score:int
+
+def run(part:Box):
+    breakpoint()
+    print part.score
+run(Box { 11 })
+''') as s:
+        s.stopped("5 in run")
+        s.reply(":p part.score", "11\n")
+        s.reply(":set part.score = 61")
+        s.reply(":c")
+        s.exit("61\n")
+
+
+def path_qualified_token(binary):
+    # The compiler reads the global. `part.other` joins too, but names no variable.
+    with Session(binary, '''namespace part
+var score = 32
+namespace
+struct Box:
+    score:int
+    other:int
+
+def run(part:Box):
+    breakpoint()
+    print part.score
+    print (part).score
+    print (part).other
+run(Box { 11, 12 })
+part.score++
+print part.score
+''') as s:
+        s.stopped("9 in run")
+        check_paths_refused(s, "debug error: qualified name part.other is not available here\n",
+                            "part.other")
+        check_paths_refused(s, "debug error: local name part collides with global part.score\n",
+                            "part.score")
+        s.reply(":c")
+        s.exit("32\n11\n12\n33\n")
+
+
+def path_qualified_scope(binary):
+    with Session(binary, '''struct Box:
+    score:int
+
+def run(n:int):
+    breakpoint()
+    if n:
+        var part = Box { n }
+        part.score++
+        print part.score
+    breakpoint()
+
+def folded():
+    let part = 11
+    breakpoint()
+    print part
+namespace part
+var score = 32
+namespace
+run(1)
+folded()
+part.score++
+print part.score
+''') as s:
+        for location in ("5 in run", "10 in run", "14 in folded"):
+            s.stopped(location)
+            check_paths_refused(s, "debug error: local name part collides with global part.score\n",
+                                "part.score")
+            check_paths_refused(s, "debug error: local part is not available here\n", "part")
+            s.reply(":c")
+        s.exit("2\n11\n33\n")
+
+
+def path_qualified_non_slot(binary):
+    with Session(binary, '''namespace part
+var score = 32
+namespace
+
+enum Choice:
+    part = 9
+
+def run():
+    breakpoint()
+run()
+breakpoint()
+part.score++
+print part.score
+''') as s:
+        s.stopped("9 in run")
+        for frame in (0, 1):
+            s.reply(f":frame {frame}")
+            check_paths_refused(s, "debug error: non-slot name part collides with global part.score\n",
+                                "part.score")
+        s.reply(":c")
+        s.stopped("11 in __top_level_expression")
+        check_paths_refused(s, "debug error: non-slot name part collides with global part.score\n",
+                            "part.score")
+        s.reply(":c")
+        s.exit("33\n")
+
+
+def path_static_late(binary):
+    with Session(binary, '''struct Box:
+    score:int
+def run():
+    static part = Box { 11 }
+    breakpoint()
+    print part.score
+    (part).score++
+namespace part
+var score = 32
+namespace
+run()
+part.score++
+print part.score
+''') as s:
+        s.stopped("5 in run")
+        check_paths_refused(s, "debug error: non-slot name part collides with global part.score\n",
+                            "part.score")
+        s.reply(":p part", "debug error: name part can refer to a value without a variable slot\n")
+        s.reply(":c")
+        s.exit("11\n33\n")
+
+
+def path_static_early(binary):
+    with Session(binary, '''namespace part
+var score = 32
+namespace
+struct Box:
+    score:int
+def run():
+    static part = Box { 11 }
+    breakpoint()
+    print part.score
+    print (part).score
+    (part).score++
+run()
+part.score++
+print part.score
+''') as s:
+        s.stopped("8 in run")
+        check_paths_refused(s, "debug error: non-slot name part collides with global part.score\n",
+                            "part.score")
+        s.reply(":c")
+        s.exit("32\n11\n33\n")
+
+
+def path_static_scopes(binary):
+    namespace = "namespace part\nvar score = 32\nnamespace\n"
+    for before in (False, True):
+        for start, frame, end in (
+            ("def outer():\n    def inner():\n", "inner", "    inner()\n"),
+            ("def outer():\n    let block = fn():\n", "function2", "    block()\n"),
+            ("for(1):\n    if true:\n", "__top_level_expression", ""),
+        ):
+            source = (namespace if before else "") + start + '''        static part = 11
+        breakpoint()
+        print part
+        part++
+''' + end
+            line = next(i for i, text in enumerate(source.splitlines(), 1) if "breakpoint()" in text)
+            if not before:
+                source += namespace
+            if end:
+                source += "outer()\n"
+            source += "part.score++\nprint part.score\n"
+            with Session(binary, source) as s:
+                s.stopped(f"{line} in {frame}")
+                check_paths_refused(s, "debug error: non-slot name part collides with global part.score\n",
+                                    "part.score")
+                check_paths_refused(s, "debug error: name part can refer to a value without a variable slot\n",
+                                    "part")
+                s.reply(":c")
+                s.exit("11\n33\n")
+
+
+def path_top_later(binary):
+    namespace = "namespace part\nvar score = 32\nnamespace\n"
+    body = "breakpoint()\nvar part = 11\npart++\nprint part\n"
+    for before in (False, True):
+        source = namespace + body if before else body + namespace
+        with Session(binary, source + "part.score++\nprint part.score\n") as s:
+            s.stopped(f"{4 if before else 1} in __top_level_expression")
+            check_paths_refused(s, "debug error: global part is not available here\n", "part")
+            check_paths_refused(s, "debug error: global name part collides with global part.score\n",
+                                "part.score")
+            s.reply(":c")
+            s.exit("12\n33\n")
+
+
+def check_declaration_collisions(binary, cases, kind):
+    namespace = "namespace part\nvar score = 32\nnamespace\n"
+    for before in (False, True):
+        for body, frame in cases:
+            source = (namespace if before else "") + body
+            if not before:
+                # Leave the function's spelling unchanged but initialize the global before calling it.
+                head, run = source.rstrip().rsplit("\n", 1)
+                source = head + "\n" + namespace + run + "\n"
+            line = next(i for i, text in enumerate(source.splitlines(), 1) if "breakpoint()" in text)
+            with Session(binary, source + "part.score++\nprint part.score\n") as s:
+                s.stopped(f"{line} in {frame}")
+                check_paths_refused(s, f"debug error: {kind} name part collides with global part.score\n",
+                                    "part.score")
+                s.reply(":c")
+                s.exit("11\n33\n")
+
+
+def check_declaration_slots(binary):
+    cases = [(f"def run(n:int):\n    {decl} part = n\n    breakpoint()\n"
+              + ("    part++\n" if decl == "var" else "")
+              + f"    print part\nrun({10 if decl == 'var' else 11})\n", "run")
+             for decl in ("let", "var")]
+    cases += [
+        ("def run(part:int):\n    breakpoint()\n    print part\nrun(11)\n", "run"),
+        ("let run = fn(part:int):\n    breakpoint()\n    print part\nrun(11)\n", "function1"),
+        ("def apply(f): f(11)\ndef run():\n    apply() part:\n        breakpoint()\n"
+         "        print part\nrun()\n", "function3"),
+        ("def run():\n    for([11]) part:\n        breakpoint()\n        print part\nrun()\n", "run"),
+        ("def run(part:int):\n    def inner():\n        breakpoint()\n        print part\n"
+         "    inner()\nrun(11)\n", "inner"),
+    ]
+    check_declaration_collisions(binary, cases, "local")
+
+
+def path_declarations(binary):
+    cases = [
+        ("def run():\n    if true:\n        enum Scores:\n            part = 11\n"
+         "        if part: print 11\n    breakpoint()\nrun()\n", "run"),
+        ("struct Box:\n    part:int\ndef run(v::Box):\n    breakpoint()\n"
+         "    print part\nrun(Box { 11 })\n", "run"),
+        ("class Box:\n    n:int\ndef run(v:Box):\n    switch v:\n        case Box(part):\n"
+         "            breakpoint()\n            print part\nrun(Box { 11 })\n", "run"),
+        ("class Box:\n    part:int\ndef run(v:Box):\n    switch v:\n        case Box::\n"
+         "            breakpoint()\n            print part\nrun(Box { 11 })\n", "run"),
+        ("def show() [part]:\n    breakpoint()\n    print part\n"
+         "def run(part:int): show()\nrun(11)\n", "show"),
+        ("def run():\n    def part(): print 11\n    breakpoint()\n    part()\nrun()\n", "run"),
+        ("def run():\n    static part = 11\n    def inner():\n        breakpoint()\n"
+         "        print part\n    inner()\nrun()\n", "inner"),
+        ("struct Box:\n    part:int\ndef run(v::Box):\n    def inner():\n        breakpoint()\n"
+         "        print part\n    inner()\nrun(Box { 11 })\n", "inner"),
+    ]
+    check_declaration_collisions(binary, cases, "non-slot")
+    check_declaration_slots(binary)
+
+
+def path_qualified_declared_local(binary):
+    namespace = "namespace part\nvar score = 32\nnamespace\n"
+    body = '''namespace zone
+struct Box:
+    score:int
+def run():
+    var zone.part = Box { 11 }
+    breakpoint()
+    print part.score
+    (part).score++
+namespace
+'''
+    for before in (True, False):
+        source = namespace + body if before else body + namespace
+        with Session(binary, source + "zone.run()\npart.score++\nprint part.score\n") as s:
+            s.stopped(f"{9 if before else 6} in zone.run")
+            check_paths_refused(s, "debug error: local name part collides with global part.score\n",
+                                "part.score")
+            s.reply(":p part", "zone.Box{11}\n")
+            s.reply(":c")
+            s.exit(f"{32 if before else 11}\n33\n")
+    with Session(binary, body + "zone.run()\n") as s:
+        s.stopped("6 in zone.run")
+        s.reply(":p part.score", "11\n")
+        s.reply(":set part.score = 77")
+        s.reply(":c")
+        s.exit("77\n")
+
+
+def check_nested_collisions(binary, decl, kind):
+    namespace = "namespace part.sub\nvar score = 32\nnamespace\n"
+    body = f'''struct Box:
+    score:int
+def run():
+    {decl} part.sub = Box {{ 11 }}
+    breakpoint()
+    print part.sub.score
+    print (part.sub).score
+    (part.sub).score++
+'''
+    for before in (True, False):
+        # With the nested namespace first, the bare path names the global.
+        # Otherwise it names the field of the declaration `part.sub`.
+        source = namespace + body if before else "namespace part\nnamespace\n" + body + namespace
+        with Session(binary, source + "run()\npart.sub.score++\nprint part.sub.score\n") as s:
+            s.stopped(f"{8 if before else 7} in run")
+            check_paths_refused(s, f"debug error: {kind} name part.sub collides with global part.sub.score\n",
+                                "part.sub.score")
+            s.reply(":c")
+            s.exit(f"{32 if before else 11}\n11\n33\n")
+
+
+def path_nested_static(binary):
+    check_nested_collisions(binary, "static", "non-slot")
+
+
+def path_nested_local(binary):
+    check_nested_collisions(binary, "var", "local")
+
+
+def path_deep_qualified(binary):
+    with Session(binary, '''namespace a.b.c
+var score = 32
+namespace
+struct Box:
+    score:int
+def run():
+    var a.b.c = Box { 11 }
+    breakpoint()
+    print a.b.c.score
+    print (a.b.c).score
+    (a.b.c).score++
+run()
+a.b.c.score++
+print a.b.c.score
+''') as s:
+        s.stopped("8 in run")
+        check_paths_refused(s, "debug error: local name a.b.c collides with global a.b.c.score\n",
+                            "a.b.c.score")
+        s.reply(":c")
+        s.exit("32\n11\n33\n")
+
+
+def path_nested_bindings(binary):
+    with Session(binary, '''namespace part.sub
+var score = 32
+namespace
+struct Box:
+    score:int
+def param(part.sub:Box):
+    breakpoint()
+    print (part.sub).score
+def loop():
+    for([Box { 12 }]) part.sub:
+        breakpoint()
+        print (part.sub).score
+def capture(part.sub:Box):
+    def inner():
+        breakpoint()
+        print (part.sub).score
+    inner()
+param(Box { 11 })
+loop()
+capture(Box { 13 })
+part.sub.score++
+print part.sub.score
+''') as s:
+        for location in ("7 in param", "11 in loop", "15 in inner"):
+            s.stopped(location)
+            check_paths_refused(s, "debug error: local name part.sub collides with global part.sub.score\n",
+                                "part.sub.score")
+            s.reply(":c")
+        s.exit("11\n12\n13\n33\n")
+
+
+def path_nested_namespace(binary):
+    with Session(binary, '''namespace part
+namespace
+struct Leaf:
+    score:int
+struct Box:
+    more:Leaf
+def run():
+    var part.sub = Box { Leaf { 11 } }
+    breakpoint()
+    print part.sub.more.score
+    (part.sub).more.score++
+namespace part.sub.more
+namespace
+run()
+''') as s:
+        s.stopped("9 in run")
+        check_paths_refused(s, "debug error: local name part.sub collides with namespace part.sub.more\n",
+                            "part.sub.more", "part.sub.more.score")
+        s.reply(":c")
+        s.exit("11\n")
+
+
+NAMESPACE_SUB = "namespace sub\nnamespace\n"
+NAMESPACE_FIELD_TYPES = '''struct Leaf:
+    score:int
+struct Box:
+    sub:Leaf
+'''
+
+
+def path_namespace_index(binary):
+    for before in (True, False):
+        # Only the first declaration order allows a second field named `sub.score`.
+        # The two source prints then select different fields of the same indexed element.
+        head = NAMESPACE_SUB if before else ""
+        types = NAMESPACE_FIELD_TYPES + ("    sub.score:int\n" if before else "")
+        body = f'''def run(n:int):
+    let part = [Box {{ Leaf {{ n }}{", 42" if before else ""} }}]
+    breakpoint()
+    print part[0].sub.score
+    print (part[0].sub).score
+'''
+        source = head + types + body + ("" if before else NAMESPACE_SUB) + "run(11)\n"
+        with Session(binary, source) as s:
+            s.stopped(f"{10 if before else 7} in run")
+            s.reply(":p part[0].sub", "Leaf{11}\n")
+            check_paths_refused(s, "debug error: path is ambiguous with namespace sub\n",
+                                "part[0].sub.score")
+            s.reply(":c")
+            s.exit(f"{42 if before else 11}\n11\n")
+
+
+def path_namespace_field(binary):
+    with Session(binary, NAMESPACE_SUB + NAMESPACE_FIELD_TYPES + '''    sub.score:int
+struct Root:
+    box:Box
+def run(n:int):
+    let a = Box { Leaf { n }, 42 }
+    let root = Root { a }
+    breakpoint()
+    print a.sub.score
+    print (a.sub).score
+    print root.box.sub.score
+    print (root.box.sub).score
+run(11)
+''') as s:
+        s.stopped("13 in run")
+        check_paths_refused(s, "debug error: path is ambiguous with namespace sub\n",
+                            "a.sub.score", "root.box.sub.score")
+        s.reply(":c")
+        s.exit("42\n11\n42\n11\n")
+
+
+def path_namespace_indices(binary):
+    with Session(binary, NAMESPACE_SUB + NAMESPACE_FIELD_TYPES + '''    sub.score:int
+    leaf:Leaf
+def run(n:int):
+    let v = [[Box { Leaf { 0 }, 0, Leaf { 0 } }, Box { Leaf { n }, 42, Leaf { 23 } }]]
+    breakpoint()
+    print v[0][1].leaf.score
+    print v[0][1].sub.score
+    print (v[0][1].sub).score
+run(11)
+''') as s:
+        s.stopped("11 in run")
+        s.reply(":p v[0][1].leaf.score", "23\n")
+        s.reply(":set v[0][1].leaf.score = 24")
+        s.reply(":p v[0][1].leaf.score", "24\n")
+        check_paths_refused(s, "debug error: path is ambiguous with namespace sub\n",
+                            "v[0][1].sub.score")
+        s.reply(":c")
+        s.exit("24\n42\n11\n")
+
+
+def path_namespace_nested_field(binary):
+    with Session(binary, '''namespace a.b
+namespace
+struct Leaf:
+    c:int
+struct Inner:
+    b:Leaf
+struct Box:
+    a:Inner
+    a.b.c:int
+def run(n:int):
+    let v = [Box { Inner { Leaf { n } }, 42 }]
+    breakpoint()
+    print v[0].a.b.c
+    print (v[0].a).b.c
+run(11)
+''') as s:
+        s.stopped("12 in run")
+        check_paths_refused(s, "debug error: path is ambiguous with namespace a\n",
+                            "v[0].a.b.c")
+        s.reply(":c")
+        s.exit("42\n11\n")
+
+
+def path_nilable(binary):
+    with Session(binary, r'''class Item:
+    text:string
+class Values:
+    sure:string
+    text:string?
+    vec:[float]?
+    item:Item?
+    missing:string? = nil
+let v = Values { "hello!", "hello!", [1.25], Item { "x" } }
+let elements = [v.text, v.missing]
+var global = v.text
+set_print_quoted(true)
+set_print_length(5)
+set_print_depth(2)
+set_print_decimals(1)
+if v.text and v.vec and v.item:
+    breakpoint()
+    print v.text
+    print v.sure
+    print v.vec
+    print v.item
+    if let first = elements[0]: print first
+    if global: print global
+
+def owned(p:string?, n:int):
+    if n: p = "param" + string(n)
+    var local:string? = nil
+    if n: local = "local" + string(n)
+    breakpoint()
+    if p: print p
+    if local: print local
+    local = nil
+owned(nil, 1)
+global = nil
+''') as s:
+        s.stopped("17 in __top_level_expression")
+        for path, text in [("v.text", '"hello"..'), ("v.sure", '"hello"..'),
+                           ("v.vec", '"[1.2]"'), ("v.item", '"Item{"..'),
+                           ("elements[0]", '"hello"..'), ("global", '"hello"..'),
+                           ("v.missing", "nil"), ("elements[1]", "nil")]:
+            s.reply(f":p {path}", text + "\n")
+        s.reply(":c")
+        s.stopped("29 in owned")
+        s.reply(":p p", '"param"..\n')
+        s.reply(":p local", '"local"..\n')
+        s.reply(":c")
+        s.exit('"hello"..\n"hello"..\n"[1.2]"\n"Item{"..\n"hello"..\n"hello"..\n'
+               '"param"..\n"local"..\n')
+
+
+def path_static_types(binary):
+    with Session(binary, '''enum Shade:
+    light
+    dark
+struct First:
+    n:int
+struct Second : First
+class Box:
+    shades:[Shade]
+    codes:[int]
+    cells:[First]
+class BoxChild : Box
+    extra = 9
+let shades = [dark]
+let global_shades:[int] = shades
+def bools(): return [true]
+def matrix(): return [[true]]
+def make_box() -> Box:
+    let source = [Second { 7 }]
+    return BoxChild { shades, shades, source }
+def run():
+    let nums:[int] = bools()
+    let grid:[[int]] = matrix()
+    let box = make_box()
+    breakpoint()
+    print nums[0]
+    print grid[0][0]
+    print box.shades[0]
+    print box.codes[0]
+    print box.cells[0]
+    print box.cells[0].n
+    print global_shades[0]
+    breakpoint()
+    print nums[0]
+    print box.codes[0]
+    print box.cells[0]
+    print global_shades[0]
+run()
+''') as s:
+        s.stopped("24 in run")
+        paths = ["nums[0]", "grid[0][0]", "box.shades[0]", "box.codes[0]", "box.cells[0]",
+                 "box.cells[0].n", "global_shades[0]"]
+        before = ["1", "1", "dark", "1", "First{7}", "7", "1"]
+        for path, value in zip(paths, before):
+            s.reply(f":p {path}", value + "\n")
+        s.reply(":p box.extra", "debug error: unknown field\n")
+        s.reply(":c")
+        s.stopped("32 in run")
+        s.reply(":set box.shades[0] = 42", "debug error: expected an enum value\n")
+        s.reply(":set box.codes[0] = dark", "debug error: expected an int\n")
+        s.reply(":set nums[0] = 42")
+        s.reply(":set box.codes[0] = 43")
+        s.reply(":p global_shades[0]", "43\n")
+        s.reply(":set box.cells[0].n = 44")
+        s.reply(":set global_shades[0] = 45")
+        s.reply(":c")
+        s.exit("\n".join(before + ["42", "45", "First{44}", "45", ""]))
+
+
+def set_enum_flags(binary):
+    with Session(binary, '''enum_flags de_bits2:
+    de_g0 = 0
+    de_g1
+    de_g2
+    de_g5 = 5
+    de_g8
+
+enum_flags de_bits3:
+    de_hneg = -1
+    de_hone
+
+enum Plain:
+    de_plain = 1
+
+def run(g:de_bits2, h:de_bits3, p:Plain):
+    breakpoint()
+    print g
+    g = de_g5 ^ de_g1
+    print g
+    breakpoint()
+    print g
+    g = ~de_g1
+    print g
+    print h + 0
+    print p
+run(de_g0, de_hone, de_plain)
+''') as s:
+        s.stopped("16 in run")
+        for literal, display in [("de_g5", "5"), ("5", "5"), ("3", "de_g1|de_g2"), ("7", "7")]:
+            s.reply(":set g = " + literal)
+            s.reply(":p g", display + "\n")
+        for literal in ("de_hneg", "-1"):
+            s.reply(":set h = " + literal)
+            s.reply(":p h", "-1\n")
+        s.reply(":set g = 4")
+        s.reply(":set g = missing", "debug error: expected an enum value\n")
+        s.reply(":set p = 2", "debug error: expected an enum value\n")
+        s.reply(":c")
+        s.stopped("20 in run")
+        s.reply(":set g = -2")
+        s.reply(":c")
+        s.exit("4\n4\n-2\n-2\n-1\nde_plain\n")
+
+
+def set_finite_float(binary):
+    with Session(binary, '''def run(x:float, expected:float):
+    breakpoint()
+    print x == expected
+    print x > 0.0
+run(1.0, 1.0e-310)
+run(1.0, 4.9e-324)
+run(1.0, 1.0e-400)
+''') as s:
+        for literal in ("1.0e-310", "4.9e-324", "1.0e-400"):
+            s.stopped("2 in run")
+            s.reply(":set x = " + literal)
+            s.reply(":set x = 1e400", "debug error: expected a float\n")
+            s.reply(":c")
+        s.exit("true\ntrue\ntrue\ntrue\ntrue\nfalse\n")
 
 
 if __name__ == "__main__":

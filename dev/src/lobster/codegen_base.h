@@ -956,16 +956,24 @@ struct CodeGenBase {
     // declares it: a variable whose every read and write the optimizer replaced by the constant
     // it holds, or removed with the code around it, is never asked for and so never declared.
     Place Local(int i) {
+        if (DebugScalarLocal(i)) return Shadow(i);
         local_used[i] = true;
         return local_places[i];
     }
-    // With stack traces on, every write to a local also lands in an array, since that is where
-    // a trace dumps them from, see PushFunId.
+    // The debugger writes scalar locals in this array. In a debugger session, use those
+    // slots as the actual storage, not as a copy of C locals that would ignore the write.
+    bool DebugScalarLocal(int i) {
+        auto k = local_places[i].k();
+        return debug_session && (k == VK_INT || k == VK_FLOAT);
+    }
+    // With stack traces on, copy other locals to the array a trace dumps, see PushFunId.
     bool ShadowLocals() { return runtime_checks >= RUNTIME_STACK_TRACE; }
     Place Shadow(int i) { return Mem(cat("locals[", i, "]"), local_places[i].rtt); }
     void LocalWritten(int idx, int width) {
         if (!ShadowLocals()) return;
-        for (int i = 0; i < width; i++) CopyValue(cb, Shadow(idx + i), Local(idx + i));
+        for (int i = idx; i < idx + width; i++) {
+            if (!DebugScalarLocal(i)) CopyValue(cb, Shadow(i), Local(i));
+        }
     }
     // The C++ backend addresses the VM's own array of globals at a constant offset, which is why
     // that array sits at the end of the VM; the C one has no way to know where that is, so it

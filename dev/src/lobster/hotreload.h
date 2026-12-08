@@ -11,6 +11,19 @@ struct HotReloadInfo {
         int slot, width;
         bool predeclaration;
         vector<int> enums;
+        int debug_ident = -1;
+    };
+    enum class DebugNameKind { Global, Local, NonSlot };
+    struct DebugNames {
+        // Names declared in this frame, including names with no slot or outside their scope.
+        map<string, DebugNameKind, std::less<>> declarations;
+        // Inherited bindings (or bindings at a top-level statement). A negative ID denotes a
+        // captured local variable. Non-slot names take precedence over variable bindings.
+        map<string, int, std::less<>> bindings;
+        set<string, std::less<>> non_slots;
+        set<string, std::less<>> namespaces;
+        string current_namespace;
+        bool operator==(const DebugNames &) const = default;
     };
     struct Statement {
         optional<string> signature;
@@ -19,6 +32,7 @@ struct HotReloadInfo {
         optional<size_t> main_start;
         vector<Variable> variables;
         vector<string> promotions;
+        int debug_names = -1;
     };
     struct Field {
         string name, type;
@@ -55,6 +69,11 @@ struct HotReloadInfo {
     string static_kind;
     vector<string> duplicate_types;
     vector<type_elem_t> non_udt_offsets;
+    // For collision checks only, including declarations with no live slot.
+    set<string, std::less<>> debug_qualified_globals, debug_namespaces;
+    vector<DebugNames> debug_names;
+    vector<int> debug_function_names;
+    int debug_root = -1;
 };
 
 extern string BeginHotReload();

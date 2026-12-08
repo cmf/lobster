@@ -320,7 +320,11 @@ COER_NODE(ToFloat, "tofloat", CONSTMETHOD)
 COER_NODE(ToString, "tostring", )
 COER_NODE(ToBool, "tobool", CONSTMETHOD)
 COER_NODE(ToInt, "toint", CONSTMETHOD)
-NARY_NODE(Block, "block", false, RETURNSMETHOD CONSTMETHOD OPTMETHOD)
+NARY_NODE(Block, "block", false, RETURNSMETHOD CONSTMETHOD OPTMETHOD
+    // The parser records the start of each statement independently of its node location.
+    // Type checking can replace a child without changing its position in the block.
+    vector<Line> debug_statement_lines;
+)
 BINARY_NODE_T(IfThen, "if", false, Node, condition, Block, truepart, STATEMENTMETHOD)
 TERNARY_NODE_T(IfElse, "if", false, Node, condition, Block, truepart, Block, falsepart, RETURNSMETHOD STATEMENTMETHOD)
 BINARY_NODE_T(While, "while", false, Node, condition, Block, wbody, RETURNSMETHOD STATEMENTMETHOD)

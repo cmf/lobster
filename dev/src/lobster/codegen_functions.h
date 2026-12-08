@@ -46,8 +46,6 @@ struct CodeGenFunctions : virtual CodeGenBase {
     vector<int> f_def_scopes;
     // After the scope table, one borrowed-reference bit per argument and local slot.
     vector<int> f_debug_borrows;
-    // The line of the statement being generated, see Generate(const Block &).
-    Line debug_stat_line { -1, -1 };
     vector<int> ownedvars;
     vector<bool> hot_reload_globals;
     bool HotReloadGlobal(int slot) const {
@@ -294,7 +292,23 @@ struct CodeGenFunctions : virtual CodeGenBase {
             for (auto [i, kr] : enumerate(f_ret_types)) SetNil(fb, RetSlot((int)i, kr));
         }
 
-        fb += cb;
+        // Only lines with multiple sites need an exact position when unarmed. A new
+        // breakpoint on a line already in progress must wait for the next visit.
+        map<Line, int> line_counts;
+        for (auto &[offset, line] : debug_hook_positions) line_counts[line]++;
+        size_t start = 0;
+        auto site = debug_site - (int)debug_hook_positions.size();
+        for (auto &[offset, line] : debug_hook_positions) {
+            if (line_counts[line] > 1) {
+                fb += string_view(cb).substr(start, offset - start);
+                append(fb, "    DebugPosition(vm) = ", site, ";\n");
+                debug_positions.emplace(site, line);
+                start = offset;
+            }
+            site++;
+        }
+        fb += string_view(cb).substr(start);
+        debug_hook_positions.clear();
         cb.clear();
 
         if (label) fb += "    epilogue:;\n";
@@ -378,18 +392,29 @@ struct CodeGenFunctions : virtual CodeGenBase {
         has_profile = false;
     }
 
-    void GenStatDebug(const Node *c) { GenLineDebug(c->line); }
-
-    void GenLineDebug(const Line &line) {
-        if (runtime_checks >= RUNTIME_STACK_TRACE) {
-            debug_stat_line = line;
-            if (cpp) {
-                append(cb, "    vm.last = {", line.line, ", ", line.fileidx, "};\n");
-            } else {
-                append(cb, "    vm->last_line = ", line.line, ";\n");
-                append(cb, "    vm->last_fileidx = ", line.fileidx, ";\n");
+    void GenStatDebug(const Node *c, const Block &block, size_t index) {
+        if (debug_session && !cpp) {
+            auto &lines = block.debug_statement_lines;
+            auto &line = index < lines.size() ? lines[index] : c->line;
+            auto ret = Is<Return>(c);
+            auto stmt = ret && (ret->make_void || Is<While>(ret->child)) ? ret->child : c;
+            auto def = Is<Define>(stmt);
+            // Declarations and synthesized loop-variable definitions are not statements.
+            // A while has its own hook at the loop target, before each condition test.
+            if (!HotReloadDeclaration(stmt) && !Is<Block>(stmt) && !Is<DefaultVal>(stmt) &&
+                !Is<While>(stmt) && !(def && (Is<DefaultVal>(def->child) ||
+                Is<ForLoopElem>(def->child) || Is<ForLoopCounter>(def->child)))) {
+                Flush();
+                GenLineDebug(line);
+                GenDebugLineHook(line);
+                return;
+            }
+            if (Is<While>(stmt)) {
+                GenLineDebug(line);
+                return;
             }
         }
+        GenLineDebug(c->line);
     }
 
     // A local is in scope after its declaration statement, up to the last statement line of
@@ -528,8 +553,8 @@ struct CodeGenFunctions : virtual CodeGenBase {
         if (hot_reload_body) {
             GenHotReloadBody(sf);
         } else {
-            for (auto c : sf.sbody->children) {
-                GenStatDebug(c);
+            for (auto [i, c] : enumerate(sf.sbody->children)) {
+                GenStatDebug(c, *sf.sbody, i);
                 Gen(c, 0);
                 assert(!tstack_size);
             }
@@ -546,17 +571,17 @@ struct CodeGenFunctions : virtual CodeGenBase {
     void GenHotReloadBody(const SubFunction &sf) {
         int ordinal = 0;
         auto leave = Label();
-        for (auto c : sf.sbody->children) {
+        for (auto [i, c] : enumerate(sf.sbody->children)) {
             auto stmt = HotReloadStatement(c, c == sf.sbody->children.back());
             auto def = Is<Define>(stmt);
             if (HotReloadDeclaration(stmt)) {
-                GenStatDebug(c);
+                GenLineDebug(c->line);
                 continue;
             }
             auto next = Label();
             append(cb, "    if (!RtHotReloadShouldRun(vm, ", ordinal, ")) goto block", next,
                    ";\n");
-            GenStatDebug(c);
+            GenStatDebug(debug_session ? stmt : c, *sf.sbody, i);
             if (!Is<DefaultVal>(stmt)) Gen(stmt, 0);
             assert(!tstack_size);
             Flush();
@@ -588,8 +613,8 @@ struct CodeGenFunctions : virtual CodeGenBase {
         auto tstack_start = tstack_size;
         (void)tstack_start;
         auto stat_line = debug_stat_line;
-        for (auto c : node.children) {
-            GenStatDebug(c);
+        for (auto [i, c] : enumerate(node.children)) {
+            GenStatDebug(c, node, i);
             if (c != node.children.back()) {
                 // Not the last element.
                 Gen(c, 0);

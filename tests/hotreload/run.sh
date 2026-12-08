@@ -862,7 +862,15 @@ if command -v python3 >/dev/null 2>&1; then
                     dbg-path-nested-bindings dbg-path-nested-namespace
                     dbg-path-namespace-index dbg-path-namespace-field
                     dbg-path-namespace-indices dbg-path-namespace-nested-field
-                    dbg-path-static-types dbg-set-enum-flags dbg-set-finite-float'
+                    dbg-path-static-types dbg-set-enum-flags dbg-set-finite-float
+                    dbg-line-break dbg-line-condition dbg-line-condition-types
+                    dbg-line-condition-truth dbg-line-refuse dbg-line-step dbg-line-pause
+                    dbg-line-same-line dbg-line-arm-midline dbg-line-reload dbg-line-restart
+                    dbg-line-evaluation
+                    dbg-line-return-if dbg-line-multiline dbg-line-condition-structs
+                    dbg-line-reload-next dbg-line-reload-finish
+                    dbg-line-evaluation-next dbg-line-evaluation-finish dbg-line-restart-step
+                    dbg-line-no-breaks'
 else
     echo 'SKIP: terminal and debugger tests (python3 not available)'
 fi

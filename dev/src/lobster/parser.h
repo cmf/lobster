@@ -407,13 +407,15 @@ struct Parser {
     }
 
     void ParseTopExp(Block *list, bool isprivate = false) {
-        if (!hot_reload_starts || list != st.toplevel->overload->gbody) {
-            ParseTopExpImpl(list, isprivate);
-            return;
-        }
+        bool track_reload = hot_reload_starts && list == st.toplevel->overload->gbody;
+        Line line { lex.token_line, lex.fileidx };
         optional<size_t> start;
-        if (lex.fileidx == 0 && !AtEndOfFile()) start = lex.tokenstart - lex.source->data();
+        if (track_reload && lex.fileidx == 0 && !AtEndOfFile())
+            start = lex.tokenstart - lex.source->data();
         ParseTopExpImpl(list, isprivate);
+        // The recursive parse of an import already recorded its first statement.
+        if (debug_scopes) list->debug_statement_lines.resize(list->Arity(), line);
+        if (!track_reload) return;
         // An import may already have recorded the first statement in the included file.
         hot_reload_starts->resize(list->children.size(), start);
         if (debug_scopes && debug_statement_names.size() < list->children.size()) {
@@ -1250,7 +1252,9 @@ struct Parser {
         if (IsNext(T_INDENT)) {
             ParseStatements(block, T_DEDENT);
         } else {
+            Line line { lex.token_line, lex.fileidx };
             ParseExpStat(block, allow_multi_assign);
+            if (debug_scopes) block->debug_statement_lines.resize(block->Arity(), line);
             CleanupStatements(block);
         }
         block_stack.pop_back();
@@ -2278,11 +2282,13 @@ struct Parser {
         RecordScopeEnds(thenp);
         st.BlockScopeCleanup();
         auto islf = IsNext(T_LINEFEED);
+        Line else_line { lex.token_line, lex.fileidx };
         if (IsNext(T_ELIF)) {
             // FIXME: we can't support a definition inside condition here because it would put it
             // before the entire nested if!
-            return new IfElse(line, cond, thenp,
-                              (new Block(lex))->Add(ParseIf(lex, nullptr, allow_multi_assign)));
+            auto elsep = (new Block(lex))->Add(ParseIf(lex, nullptr, allow_multi_assign));
+            if (debug_scopes) elsep->debug_statement_lines.push_back(else_line);
+            return new IfElse(line, cond, thenp, elsep);
         } else if (IsNext(T_ELSE)) {
             return new IfElse(line, cond, thenp, ParseBlock(-1, false, allow_multi_assign));
         } else {

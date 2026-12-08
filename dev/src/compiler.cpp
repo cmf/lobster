@@ -409,6 +409,8 @@ string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
         if (parser.debug_scopes) {
             auto &info = *opts.hot_reload_info;
             info.debug_root = sf->idx;
+            info.debug_lines = std::move(cg.debug_lines);
+            info.debug_positions = std::move(cg.debug_positions);
             info.debug_function_names.resize(st.subfunctiontable.size(), -1);
             for (auto fn : st.subfunctiontable) {
                 if (!fn->overload) continue;

@@ -197,6 +197,32 @@ struct CodeGenBase {
     // The static type of each slot of every variable, by its index in sids.
     vector<TypeRef> var_types;
     int nlabel = 0;
+    int debug_site = 0;
+    set<pair<int, int>> debug_lines;
+    vector<pair<size_t, Line>> debug_hook_positions;
+    map<int, Line> debug_positions;
+
+    // The line of the statement being generated, see Generate(const Block &).
+    Line debug_stat_line { -1, -1 };
+
+    void GenLineDebug(const Line &line) {
+        if (runtime_checks >= RUNTIME_STACK_TRACE) {
+            debug_stat_line = line;
+            if (cpp) {
+                append(cb, "    vm.last = {", line.line, ", ", line.fileidx, "};\n");
+            } else {
+                append(cb, "    vm->last_line = ", line.line, ";\n");
+                append(cb, "    vm->last_fileidx = ", line.fileidx, ";\n");
+            }
+        }
+    }
+
+    void GenDebugLineHook(const Line &line) {
+        if (line.line <= 0 || (size_t)line.fileidx >= parser.lex.filenames.size()) return;
+        debug_lines.emplace(line.fileidx, line.line);
+        debug_hook_positions.emplace_back(cb.size(), line);
+        append(cb, "    if (DebugArmed(vm)) RtDebugLine(vm, ", debug_site++, ");\n");
+    }
 
     CodeGenBase(CodeGen &codegen, Parser &_p, SymbolTable &_st, const CompileOptions &opts)
         : codegen(codegen), parser(_p), st(_st), runtime_checks(opts.runtime_checks),

@@ -29,6 +29,7 @@ struct LoadedFile : Line {
     std::shared_ptr<string> source { new string() };
     TType token = T_NONE;
     int tokline = 1;  // line before, if current token crossed a line
+    int token_line = 1;  // line where the current source token starts
     bool islf = false;
     bool cont = false;
     string_view sattr;
@@ -285,7 +286,7 @@ struct Lex : LoadedFile {
         islf = false;
         whitespacebefore = 0;
         char c = 0;
-        for (;;) switch (tokenstart = p, c = *p++) {
+        for (token_line = tokline;; token_line = tokline) switch (tokenstart = p, c = *p++) {
             case '\0':
                 p--;
                 if (indentstack.size() > 1) {

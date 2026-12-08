@@ -73,6 +73,8 @@ struct HotReloadInfo {
     set<string, std::less<>> debug_qualified_globals, debug_namespaces;
     vector<DebugNames> debug_names;
     vector<int> debug_function_names;
+    set<pair<int, int>> debug_lines;  // File index and compiled line number.
+    map<int, Line> debug_positions;   // Hook sites on lines with multiple statements.
     int debug_root = -1;
 };
 

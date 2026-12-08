@@ -187,8 +187,8 @@ struct CodeGenFlow : virtual CodeGenBase {
         auto loopback = EmitLabelDefBackwards();
         // A continue jumps here from inside the body, which the condition is not part of.
         if (debug_session && !cpp) {
-            append(cb, "    vm->last_line = ", node.line.line, ";\n");
-            append(cb, "    vm->last_fileidx = ", node.line.fileidx, ";\n");
+            GenLineDebug(debug_stat_line);
+            GenDebugLineHook(debug_stat_line);
         }
         loops.push_back({ &node, temptypestack.size(), loopback });
         auto jumpout = Label();

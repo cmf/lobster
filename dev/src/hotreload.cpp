@@ -62,7 +62,8 @@ static string_view DebugCommandName(string_view line) {
 
 static bool DebugStoppedCommand(string_view command) {
     return command == ":bt" || command == ":frame" || command == ":locals" || command == ":c" ||
-           command == ":p" || command == ":set";
+           command == ":p" || command == ":set" || command == ":step" ||
+           command == ":next" || command == ":finish";
 }
 
 static void DebugReply(string output = {}) {
@@ -70,24 +71,84 @@ static void DebugReply(string output = {}) {
     HotReloadMessage(output + "(debug)");
 }
 
+struct DebugBreakpoint {
+    size_t number;
+    string file;
+    int line;
+    string condition;
+    bool reported = false;
+};
+
+struct ReloadRequests;
+struct ReloadProgram;
+static bool DebugRunningCommand(string_view line, ReloadRequests &requests,
+                                const ReloadProgram *program, VM *vm);
+
 struct ReloadRequests {
     static constexpr auto waiting_env = "LOBSTER_HOT_RELOAD_WAITING";
     static constexpr auto requested_env = "LOBSTER_HOT_RELOAD_REQUESTED";
     static constexpr auto line_env = "LOBSTER_HOT_RELOAD_LINE";
+    static constexpr auto breaks_env = "LOBSTER_HOT_RELOAD_BREAKPOINTS";
     static constexpr string_view reload = ":reload", restart = ":restart";
 
     char *const *argv;
+    const bool debug_session;
     bool waiting = getenv(waiting_env) != nullptr;
     bool requested = getenv(requested_env) != nullptr;
     string line = getenv(line_env) ? getenv(line_env) : "";
     optional<string> evaluation;
     int input = STDIN_FILENO;
     const bool terminal_input = isatty(STDIN_FILENO);
+    vector<DebugBreakpoint> breaks = {};
+    size_t next_break = 1;
+
+    string SaveBreaks() const {
+        if (next_break == 1) return {};
+        auto text = cat(next_break, "\n");
+        for (auto &bp : breaks) {
+            append(text, bp.number, "\n", bp.line, "\n", int(bp.reported), "\n",
+                   bp.file.size(), "\n", bp.condition.size(), "\n", bp.file, bp.condition);
+        }
+        return text;
+    }
+
+    void LoadBreaks(string_view text) {
+        auto number = [&](auto &out) {
+            auto end = text.find('\n');
+            if (!end || end == text.npos) return false;
+            std::errc ec;
+            out = parse_int<std::decay_t<decltype(out)>>(text.substr(0, end), 10, &ec);
+            text.remove_prefix(end + 1);
+            return ec == std::errc();
+        };
+        size_t next;
+        if (!number(next) || !next) return;
+        vector<DebugBreakpoint> loaded;
+        while (!text.empty()) {
+            DebugBreakpoint bp{};
+            size_t file_size, condition_size;
+            int reported;
+            if (!number(bp.number) || !bp.number || bp.number >= next || !number(bp.line) ||
+                bp.line <= 0 || !number(reported) || !number(file_size) || !file_size ||
+                !number(condition_size) || file_size > text.size() ||
+                condition_size > text.size() - file_size) return;
+            bp.file = text.substr(0, file_size);
+            bp.condition = text.substr(file_size, condition_size);
+            bp.reported = reported != 0;
+            text.remove_prefix(file_size + condition_size);
+            loaded.push_back(std::move(bp));
+        }
+        next_break = next;
+        breaks = std::move(loaded);
+    }
 
     [[noreturn]] void Restart(bool wait) const {
+        auto saved_breaks = debug_session ? SaveBreaks() : string();
         if (!(wait ? setenv(waiting_env, "1", 1) : unsetenv(waiting_env)) &&
             !(requested ? setenv(requested_env, "1", 1) : unsetenv(requested_env)) &&
-            !(!line.empty() ? setenv(line_env, line.c_str(), 1) : unsetenv(line_env))) {
+            !(!line.empty() ? setenv(line_env, line.c_str(), 1) : unsetenv(line_env)) &&
+            (!debug_session || !(saved_breaks.empty() ? unsetenv(breaks_env) :
+                                  setenv(breaks_env, saved_breaks.c_str(), 1)))) {
             const char *path = argv[0];
             #ifdef __APPLE__
                 char executable[PROC_PIDPATHINFO_MAXSIZE];
@@ -127,25 +188,28 @@ struct ReloadRequests {
                 if (handle(std::move(complete))) return;
             } else if (line != "#" || !waiting) {
                 line += c;
-                if (waiting && !reload.starts_with(line) && !restart.starts_with(line))
+                if (waiting && !debug_session && !reload.starts_with(line) &&
+                    !restart.starts_with(line))
                     line = "#";
             }
         }
     }
 
-    void Collect(int timeout, bool collect_signal, bool debug_session) {
+    void Collect(int timeout, bool collect_signal, const ReloadProgram *program = nullptr,
+                 VM *vm = nullptr) {
         if (collect_signal && TakeReloadSignal()) requested = true;
         if (evaluation) return;
         ReadLines(requested ? 0 : timeout, [&](string complete) {
             if (complete == reload) requested = true;
-            else if (complete == restart) Restart(waiting);
+            else if (complete == restart) {
+                if (vm && vm->debug_step_depth)
+                    DebugReply("debug: pending step or pause cancelled by restart");
+                Restart(waiting);
+            } else if (debug_session && DebugRunningCommand(complete, *this, program, vm))
+                return false;
             else if (!waiting) {
-                if (debug_session && DebugStoppedCommand(DebugCommandName(DebugTrim(complete)))) {
-                    DebugReply("debug error: not stopped");
-                } else {
-                    evaluation = std::move(complete);
-                    return true;
-                }
+                evaluation = std::move(complete);
+                return true;
             }
             return false;
         });
@@ -153,7 +217,7 @@ struct ReloadRequests {
 
     void Wait() {
         // SIGUSR1 stays blocked, so it does not interrupt poll.
-        do { Collect(50, true, false); } while (!requested);
+        do { Collect(50, true); } while (!requested);
         requested = false;
     }
 };
@@ -410,6 +474,25 @@ struct HotReloadSession {
     size_t active = 0, plain = 0;
     bool evaluating = false;
     optional<size_t> debug_frame = std::nullopt;
+    bool debug_pause = false;
+
+    void DebugArm(VM &vm) const {
+        if (!vm.debug_armed && !requests.breaks.empty()) {
+            auto &positions = programs[active].info.debug_positions;
+            for (auto [i, frame] : enumerate(vm.fun_id_stack)) {
+                auto caller = i + 1 < vm.fun_id_stack.size();
+                auto loc = caller ? Line{ vm.fun_id_stack[i + 1].line,
+                                          vm.fun_id_stack[i + 1].fileidx } : vm.last;
+                auto site = caller ? frame.debug_position : vm.debug_position;
+                auto it = positions.find(site);
+                if (it != positions.end() && it->second == loc) {
+                    frame.debug_line = loc;
+                    frame.debug_site = site;
+                }
+            }
+        }
+        vm.debug_armed = !requests.breaks.empty() || vm.debug_step_depth != 0;
+    }
 
     size_t Resume(const VM &vm) const {
         return programs[active].ProgramOrdinal(vm.hot_reload_resume);
@@ -543,7 +626,7 @@ struct HotReloadSession {
     }
 
     bool Poll(VM &vm) {
-        requests.Collect(0, evaluating || !vm.hot_reload_pending, vm.vma.debug_session);
+        requests.Collect(0, evaluating || !vm.hot_reload_pending, &programs[plain], &vm);
         // Let a nested loop return on a new request. Apply it only after evaluation ends.
         if (evaluating) return requests.requested || requests.evaluation.has_value();
         if (vm.hot_reload_pending) return true;
@@ -603,6 +686,7 @@ struct HotReloadSession {
         vm.vma.jit_entry = next.entry;
         vm.udt_lookup.clear();
         vm.last = { -1, -1 };
+        if (requests.debug_session) DebugArm(vm);
         vm.hot_reload_resume = (int)(evaluate ? *next.evaluation : next.CodeOrdinal(ordinal));
     }
 
@@ -652,16 +736,18 @@ static Line DebugLine(const VM &vm, size_t index) {
     return { callee.line, callee.fileidx };
 }
 
+static Line DebugSourceLocation(const ReloadProgram &program, Line loc) {
+    if (program.evaluation && loc.fileidx == 0 && loc.line > program.evaluation_line) loc.line--;
+    return loc;
+}
+
 static string DebugLocation(const VM &vm, size_t index) {
     auto &meta = *vm.vma.meta;
     Line loc = DebugLine(vm, index);
     // The evaluated line was compiled into the main file before the running statement.
     // The evaluated line itself reports the running statement's line.
     auto &session = *vm.hot_reload_session;
-    if (session.evaluating && loc.fileidx == 0 &&
-        loc.line > session.programs[session.active].evaluation_line) {
-        loc.line--;
-    }
+    if (session.evaluating) loc = DebugSourceLocation(session.programs[session.active], loc);
     string_view file = vm.vma.programname;
     if (loc.fileidx >= 0 && (size_t)loc.fileidx < meta.file_names.size()) {
         file = meta.file_names[loc.fileidx];
@@ -745,6 +831,34 @@ static string_view DebugIdentifier(string_view &path) {
     auto name = path.substr(0, n);
     path.remove_prefix(n);
     return name;
+}
+
+static string_view DebugIndex(string_view &path, iint &index) {
+    auto end = path.find(']');
+    if (end == path.npos) return "expected a closing bracket";
+    auto text = DebugTrim(path.substr(1, end - 1));
+    if (text.empty()) return "expected an integer index";
+    std::errc ec;
+    index = parse_int<iint>(text, 10, &ec);
+    if (ec != std::errc()) return "expected an integer index";
+    path.remove_prefix(end + 1);
+    return {};
+}
+
+static string_view DebugPathSyntax(string_view path) {
+    if (DebugIdentifier(path).empty()) return "expected a path";
+    while (!path.empty()) {
+        if (path.front() == '.') {
+            path.remove_prefix(1);
+            if (DebugIdentifier(path).empty()) return "expected a field name";
+        } else if (path.front() == '[') {
+            iint index;
+            if (auto error = DebugIndex(path, index); !error.empty()) return error;
+        } else {
+            return "invalid path";
+        }
+    }
+    return {};
 }
 
 // The lexer can join a namespace and the next identifier while walking fields.
@@ -977,12 +1091,8 @@ static string DebugResolvePath(VM &vm, size_t index, string_view path, DebugSlot
                                 : DebugSlot{ const_cast<void *>(SubSlots(fields, member->slot)),
                                              &ft, {}, &vm.GetTypeInfo(actual->type) };
         } else if (path.front() == '[') {
-            auto end = path.find(']');
-            if (end == string_view::npos) return "expected a closing bracket";
-            auto text = DebugTrim(path.substr(1, end - 1));
-            std::errc ec;
-            auto i = text.empty() ? 0 : parse_int<iint>(text, 10, &ec);
-            if (text.empty() || ec != std::errc()) return "expected an integer index";
+            iint i;
+            if (auto error = DebugIndex(path, i); !error.empty()) return string(error);
             if (slot.type->t != RTT_VECTOR) return "expected a vector";
             auto vector = LoadSlot(slot.slots, 0).vvalnil();
             if (!vector) return "nil reference";
@@ -992,7 +1102,6 @@ static string DebugResolvePath(VM &vm, size_t index, string_view path, DebugSlot
                 return "element type does not match storage";
             if (i < 0 || i >= vector->len) return "index out of range";
             slot = { vector->AtSt(i), &et, {}, &vector->ElemType(vm) };
-            path.remove_prefix(end + 1);
         } else {
             return "invalid path";
         }
@@ -1069,6 +1178,176 @@ static string DebugPath(VM &vm, size_t index, string_view path, bool write) {
     return output;
 }
 
+static string DebugBreakDescription(const DebugBreakpoint &bp, const ReloadProgram *program) {
+    string disk_source;
+    string_view source;
+    if (program) {
+        auto &files = program->info.files;
+        auto file = std::find(files.begin(), files.end(), bp.file);
+        if (file != files.end()) {
+            auto name = program->meta->file_names[file - files.begin()];
+            auto it = program->info.sources.find(name);
+            if (it != program->info.sources.end()) source = *it->second.second;
+        }
+    }
+    if (!source.data() && LoadFile(bp.file, &disk_source) >= 0) source = disk_source;
+    for (int i = 1; i < bp.line && source.data(); i++) {
+        auto end = source.find('\n');
+        source = end == source.npos ? string_view() : source.substr(end + 1);
+    }
+    if (source.data()) source = source.substr(0, source.find_first_of("\r\n"));
+    else source = "<source unavailable>";
+    return cat("debug: breakpoint ", bp.number, " ", bp.file, ":", bp.line,
+               bp.condition.empty() ? "" : " if ", bp.condition, ": ", source, "\n");
+}
+
+static optional<string> DebugBreakCommand(string_view command, string_view argument,
+                                          ReloadRequests &requests, const ReloadProgram *program) {
+    if (command == ":breaks") {
+        if (!argument.empty()) return "debug error: expected :breaks";
+        if (requests.breaks.empty()) return "debug: no breakpoints\n";
+        string output;
+        for (auto &bp : requests.breaks) output += DebugBreakDescription(bp, program);
+        return output;
+    }
+    if (command == ":clear") {
+        if (argument == "all") {
+            requests.breaks.clear();
+        } else {
+            if (argument.empty()) return "debug error: unknown breakpoint number";
+            std::errc ec;
+            auto n = parse_int<size_t>(argument, 10, &ec);
+            auto &breaks = requests.breaks;
+            auto bp = std::find_if(breaks.begin(), breaks.end(),
+                                   [n](const auto &b) { return b.number == n; });
+            if (ec != std::errc() || bp == breaks.end())
+                return "debug error: unknown breakpoint number";
+            breaks.erase(bp);
+        }
+        return string();
+    }
+    if (command != ":break") return std::nullopt;
+    auto colon = argument.rfind(':');
+    if (!colon || colon == argument.npos) return "debug error: expected FILE:LINE [if PATH]";
+    auto file = DebugTrim(argument.substr(0, colon));
+    auto rest = DebugTrim(argument.substr(colon + 1));
+    auto line_text = DebugCommandName(rest);
+    if (file.empty() || line_text.empty()) return "debug error: expected FILE:LINE [if PATH]";
+    std::errc ec;
+    auto line = parse_int<int>(line_text, 10, &ec);
+    if (ec != std::errc() || line <= 0)
+        return "debug error: expected FILE:LINE [if PATH]";
+    string_view condition;
+    rest = DebugTrim(rest.substr(line_text.size()));
+    if (!rest.empty()) {
+        if (DebugCommandName(rest) != "if") return "debug error: expected if PATH";
+        condition = DebugTrim(rest.substr(2));
+        if (auto error = DebugPathSyntax(condition); !error.empty())
+            return cat("debug error: breakpoint condition: ", error);
+    }
+    if (!program) return "debug error: no compiled program";
+    auto path = std::filesystem::path(file).lexically_normal().string();
+    auto suffix = cat("/", path);
+    int fileidx = -1;
+    auto &info = program->info;
+    for (auto [i, candidate] : enumerate(info.files)) {
+        auto normalized = std::filesystem::path(candidate).lexically_normal().string();
+        if (normalized != path && !normalized.ends_with(suffix)) continue;
+        if (fileidx >= 0) return cat("debug error: ambiguous file ", file);
+        fileidx = (int)i;
+    }
+    if (fileidx < 0) return cat("debug error: unknown file ", file);
+    if (!info.debug_lines.count({ fileidx, line })) return "debug error: line has no statement";
+    requests.breaks.push_back({ requests.next_break++, info.files[fileidx], line, string(condition) });
+    return DebugBreakDescription(requests.breaks.back(), program);
+}
+
+static bool DebugRunningCommand(string_view line, ReloadRequests &requests,
+                                const ReloadProgram *program, VM *vm) {
+    line = DebugTrim(line);
+    auto command = DebugCommandName(line);
+    auto argument = DebugTrim(line.substr(command.size()));
+    auto result = DebugBreakCommand(command, argument, requests, program);
+    if (result) {
+        if (vm) vm->hot_reload_session->DebugArm(*vm);
+    } else if (command == ":pause") {
+        if (!argument.empty()) {
+            result = "debug error: expected :pause";
+        } else if (vm) {
+            auto &session = *vm->hot_reload_session;
+            session.debug_pause = true;
+            vm->debug_step_depth = std::numeric_limits<size_t>::max();
+            session.DebugArm(*vm);
+            result = "debug: pause requested";
+        } else {
+            result = "debug error: not running";
+        }
+    } else if (DebugStoppedCommand(command)) {
+        result = "debug error: not stopped";
+    }
+    if (!result) return false;
+    DebugReply(std::move(*result));
+    return true;
+}
+
+static bool DebugBreakCondition(VM &vm, DebugBreakpoint &bp) {
+    if (bp.condition.empty()) return true;
+    DebugSlot slot;
+    auto error = DebugResolvePath(vm, 0, bp.condition, slot);
+    if (error.empty()) {
+        auto t = slot.type->t;
+        // A source if accepts single values, not structs. Nilable references have the
+        // runtime type of their contents. Enums (including bool) and typeids are ints.
+        switch (t) {
+            case RTT_INT: case RTT_FLOAT: case RTT_FUNCTION: case RTT_NIL:
+            case RTT_RESOURCE: case RTT_STRING: case RTT_CLASS: case RTT_VECTOR: {
+                auto value = slot.packed ? LoadField(slot.slots, *slot.packed)
+                                         : LoadSlot(slot.slots, 0);
+                // TruthOperand emits this same truth test, including for float payload bits.
+                return value.True();
+            }
+            default: error = "condition has no truth value";
+        }
+    }
+    if (!bp.reported) {
+        bp.reported = true;
+        DebugReply(cat("debug error: breakpoint ", bp.number, " condition: ", error));
+    }
+    return false;
+}
+
+void DebugLineHook(VM *vm, int site) {
+    if (vm->fun_id_stack.empty()) return;
+    auto &session = *vm->hot_reload_session;
+    auto &frame = vm->fun_id_stack.back();
+    auto loc = vm->last;
+    // Within one activation, forward sites on the same line are one visit. A backedge
+    // repeats the line even if the loop never visits a different source line.
+    bool first = loc != frame.debug_line || site <= frame.debug_site;
+    frame.debug_line = loc;
+    frame.debug_site = site;
+    auto &program = session.programs[session.active];
+    string reason;
+    auto kind = session.debug_pause ? DebugStopKind::Pause : DebugStopKind::Step;
+    if (first && !(program.evaluation && loc.fileidx == 0 && loc.line == program.evaluation_line)) {
+        auto &file = program.info.files[loc.fileidx];
+        auto line = DebugSourceLocation(program, loc).line;
+        for (auto &bp : session.requests.breaks) {
+            if (bp.line == line && bp.file == file && DebugBreakCondition(*vm, bp)) {
+                reason = cat("breakpoint ", bp.number);
+                kind = DebugStopKind::Breakpoint;
+                break;
+            }
+        }
+    }
+    if (reason.empty()) {
+        if (vm->fun_id_stack.size() > vm->debug_step_depth) return;
+        reason = session.debug_pause ? "pause" : "step";
+    }
+    if (DebugStop(*vm, reason, kind) == DebugAction::Quit)
+        vm->NormalExit("Program terminated by debugger");
+}
+
 enum class DebugCommandAction { Continue, Quit, Reload, Restart };
 
 struct DebugCommandResult {
@@ -1077,10 +1356,17 @@ struct DebugCommandResult {
 };
 
 // Command handling does not read or write the channel or perform a session action.
-static DebugCommandResult HandleDebugCommand(string_view line, VM &vm, size_t &selected) {
+static DebugCommandResult HandleDebugCommand(string_view line, VM &vm, size_t &selected,
+                                             DebugStopKind kind) {
     line = DebugTrim(line);
     auto command = DebugCommandName(line);
     auto argument = DebugTrim(line.substr(command.size()));
+    auto &session = *vm.hot_reload_session;
+    if (auto result = DebugBreakCommand(command, argument, session.requests,
+                                        &session.programs[session.plain])) {
+        session.DebugArm(vm);
+        return { std::move(*result) };
+    }
     if (command == ":frame") {
         if (argument.empty()) return { "debug error: expected a frame number" };
         std::errc error;
@@ -1094,6 +1380,16 @@ static DebugCommandResult HandleDebugCommand(string_view line, VM &vm, size_t &s
     if (command == ":p" || command == ":set")
         return { DebugPath(vm, selected, argument, command == ":set") };
     if (argument.empty()) {
+        if (command == ":pause") return { "debug error: not running" };
+        if (command == ":step" || command == ":next" || command == ":finish") {
+            if (kind == DebugStopKind::Error) return { "debug error: cannot step after an error" };
+            auto depth = vm.fun_id_stack.size();
+            if (command == ":finish" && depth <= 1) return { "debug error: no caller" };
+            vm.debug_step_depth = command == ":step" ? std::numeric_limits<size_t>::max()
+                                : depth - (command == ":finish");
+            session.DebugArm(vm);
+            return { {}, DebugCommandAction::Continue };
+        }
         if (command == ":bt") {
             string output;
             for (size_t i = 0; i < vm.fun_id_stack.size(); i++) {
@@ -1124,7 +1420,7 @@ static optional<DebugAction> ReadDebugInput(VM &vm, DebugStopKind kind, int time
     optional<DebugAction> action;
     if (requests.input >= 0) {
         requests.ReadLines(timeout, [&](string line) {
-            auto result = HandleDebugCommand(line, vm, *session.debug_frame);
+            auto result = HandleDebugCommand(line, vm, *session.debug_frame, kind);
             DebugReply(std::move(result.output));
             if (result.action == DebugCommandAction::Reload) requests.requested = true;
             if (result.action == DebugCommandAction::Restart) requests.Restart(requests.waiting);
@@ -1150,6 +1446,9 @@ DebugAction DebugSessionStop(VM &vm, string_view reason, DebugStopKind kind,
                    " (", kind == DebugStopKind::Error ? "error: " : "",
                    reason.substr(0, reason.find_first_of(string_view("\r\n\0", 3))), ")"));
     auto &session = *vm.hot_reload_session;
+    vm.debug_step_depth = 0;
+    session.debug_pause = false;
+    session.DebugArm(vm);
     if (session.requests.input < 0) return DebugContinue(kind);
     session.debug_frame = 0;
     auto action = window ? window(vm, reason, kind, false) : std::nullopt;
@@ -1163,7 +1462,11 @@ pair<string, iint> RunHotReload(NativeRegistry &nfr, string fn, const string &ma
                                 bool parsedump, char *const argv[], vector<string> &&program_args,
                                 const CompileOptions &copts, const RunOptions &ropts,
                                 string &error) {
-    ReloadRequests requests { argv };
+    ReloadRequests requests { argv, copts.runtime_checks >= RUNTIME_DEBUGGER };
+    if (requests.debug_session) {
+        if (auto breaks = getenv(ReloadRequests::breaks_env)) requests.LoadBreaks(breaks);
+        unsetenv(ReloadRequests::breaks_env);
+    }
     // The environment is a hand-off, not part of the program's environment.
     unsetenv(ReloadRequests::waiting_env);
     unsetenv(ReloadRequests::requested_env);
@@ -1211,6 +1514,7 @@ pair<string, iint> RunHotReload(NativeRegistry &nfr, string fn, const string &ma
     VMAllocator vma(std::move(args));
     auto &vm = *vma.vm;
     vm.hot_reload_session = &session;
+    if (requests.debug_session) session.DebugArm(vm);
     vm.hot_reload_hook = [](VM &v) { return v.hot_reload_session->Poll(v); };
     #ifdef USE_EXCEPTION_HANDLING
     try {

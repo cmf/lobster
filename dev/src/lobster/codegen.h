@@ -171,6 +171,21 @@ struct CodeGen final : CodeGenBuiltin, CodeGenTypeTable, CodeGenOps, CodeGenRefC
                          "int RtHotReloadComplete(VMRef, int);\n"
                          "int RtHotReloadLeft(VMRef);\n\n";
         }
+        if (debug_session && !cpp) {
+            // The JIT runs in this process. Use the host offset without changing the C
+            // prefix (VMBase) shared by code generated with or without the flags.
+            #if defined(__GNUC__) || defined(__clang__)
+                #pragma GCC diagnostic push
+                #pragma GCC diagnostic ignored "-Winvalid-offsetof"
+            #endif
+            append(c_codegen, "#define DebugArmed(vm) (*(const int *)((const char *)(vm) + ",
+                   offsetof(VM, debug_armed), "))\nvoid RtDebugLine(VMRef, int);\n",
+                   "#define DebugPosition(vm) (*(int *)((char *)(vm) + ",
+                   offsetof(VM, debug_position), "))\n");
+            #if defined(__GNUC__) || defined(__clang__)
+                #pragma GCC diagnostic pop
+            #endif
+        }
         auto natives_decl_offset = c_codegen.size();
 
         // Start of the actual generated code.

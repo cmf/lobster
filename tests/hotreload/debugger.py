@@ -1496,6 +1496,524 @@ run(1.0, 1.0e-400)
         s.exit("true\ntrue\ntrue\ntrue\ntrue\nfalse\n")
 
 
+def line_break_description(number, line, text, condition="", file=SOURCE):
+    suffix = f" if {condition}" if condition else ""
+    return f"debug: breakpoint {number} {file.absolute()}:{line}{suffix}: {text}\n"
+
+
+def line_break(binary):
+    helper = Path("helper.lobster")
+    helper.write_text('''def check(i:int) -> bool:
+    print "check {i}"
+    flush_output()
+    return true
+def hit(n:int):
+    if check(n): print "hit {n}"
+    flush_output()
+''')
+    with Session(binary, '''import helper
+def run():
+    while not exists_file("go"): hot_reload()
+    for(2) i: hit(i)
+run()
+''') as s:
+        description = line_break_description(1, 6, '    if check(n): print "hit {n}"', file=helper)
+        s.reply(":break helper.lobster:6", description)
+        s.reply(":breaks", description)
+        Path("go").touch()
+        for i in range(2):
+            s.expect_err("debug: stopped at helper.lobster:6 in hit (breakpoint 1)\n" + PROMPT)
+            assert OUT.read_text() == "check 0\nhit 0\n" * i
+            s.reply(":p n", f"{i}\n")
+            s.reply(":c")
+        s.exit("check 0\nhit 0\ncheck 1\nhit 1\n")
+
+
+def line_condition(binary):
+    with Session(binary, '''class Flags:
+    gates:[bool]
+let state = Flags { [false] }
+def run():
+    breakpoint()
+    for(3) i:
+        state.gates[0] = i == 1
+        print i
+run()
+''') as s:
+        s.stopped("5 in run")
+        s.reply(":break main.lobster:8 if state.gates[1]",
+                line_break_description(1, 8, "        print i", "state.gates[1]"))
+        s.reply(":break main.lobster:8 if state.gates[ 0 ]",
+                line_break_description(2, 8, "        print i", "state.gates[ 0 ]"))
+        s.reply(":c")
+        s.expect_err("debug error: breakpoint 1 condition: index out of range\n" + PROMPT)
+        s.stopped("8 in run", "breakpoint 2")
+        s.reply(":p state.gates[0]", "true\n")
+        s.reply(":c")
+        s.exit("0\n1\n2\n")
+
+
+def line_condition_types(binary):
+    with Session(binary, '''class Flags:
+    gate:int<8> = 0
+    label:string? = nil
+let flags = Flags {}
+def run(view:Flags):
+    let negative_zero = -float(command_line_arguments().length)
+    breakpoint()
+    for(2) i:
+        flags.gate = i
+        if i: flags.label = "open"
+        print view.gate + int(negative_zero)
+        print view.label
+        if negative_zero: print "negative zero"
+run(flags)
+''') as s:
+        s.stopped("7 in run")
+        for number, line, text, path in (
+                (1, 11, "        print view.gate + int(negative_zero)", "view.gate"),
+                (2, 11, "        print view.gate + int(negative_zero)", "flags.gate"),
+                (3, 12, "        print view.label", "flags.label"),
+                (4, 13, '        if negative_zero: print "negative zero"', "negative_zero")):
+            s.reply(f":break main.lobster:{line} if {path}",
+                    line_break_description(number, line, text, path))
+        s.reply(":c")
+        s.expect_err("debug error: breakpoint 1 condition: borrowed local\n" + PROMPT)
+        for line, number in ((13, 4), (11, 2), (12, 3), (13, 4)):
+            s.stopped(f"{line} in run", f"breakpoint {number}")
+            s.reply(":c")
+        s.exit("0\nnil\nnegative zero\n1\nopen\nnegative zero\n")
+
+
+def line_condition_truth(binary):
+    source = '''enum Choice:
+    off
+    on
+class Box:
+    x:float
+    text:string? = nil
+    items:[int]? = nil
+    child:Box? = nil
+def Callback() -> int
+let cb:Callback = fn(): 9
+let nums = [0, 1]
+let flags = [false, true]
+let choices = [off, on]
+let floats = [0.0, nan, 1.0e-310]
+let box = Box { -0.0 }
+let present = Box { 0.0, text: "", items: [], child: box }
+breakpoint()
+'''
+    cases = [
+        ("nums[0]", False), ("nums[1]", True),
+        ("flags[0]", False), ("flags[1]", True),
+        ("choices[0]", False), ("choices[1]", True),
+        ("box.text", False), ("present.text", True),
+        ("box.items", False), ("present.items", True),
+        ("box.child", False), ("present.child", True),
+        ("cb", True),
+        ("floats[0]", False), ("floats[1]", True), ("floats[2]", True),
+        ("box.x", True),  # The source if tests the payload bits, including the sign bit.
+    ]
+    stop = source.count("\n")
+    source += "".join(f'if {path}: print "{path}"\n' for path, _ in cases)
+    with Session(binary, source) as s:
+        s.stopped(f"{stop} in __top_level_expression")
+        for number, (path, _) in enumerate(cases, 1):
+            line = stop + number
+            s.reply(f":break main.lobster:{line} if {path}",
+                    line_break_description(number, line, source.splitlines()[line - 1], path))
+        s.reply(":c")
+        for number, (_, truth) in enumerate(cases, 1):
+            if truth:
+                s.stopped(f"{stop + number} in __top_level_expression", f"breakpoint {number}")
+                s.reply(":c")
+        s.exit("".join(f"{path}\n" for path, truth in cases if truth))
+
+
+def line_refuse(binary):
+    with Session(binary, '''def run():
+    breakpoint()
+    // This line has no statement.
+    let folded = 5
+    print folded
+run()
+''') as s:
+        s.stopped("2 in run")
+        s.reply(":break missing.lobster:5", "debug error: unknown file missing.lobster\n")
+        for line in (3, 4):
+            s.reply(f":break main.lobster:{line}", "debug error: line has no statement\n")
+        s.reply(":break main.lobster:5 if nums[not_an_index]",
+                "debug error: breakpoint condition: expected an integer index\n")
+        s.reply(":break main.lobster:5 if folded + 1", "debug error: breakpoint condition: invalid path\n")
+        s.reply(":break main.lobster:5", line_break_description(1, 5, "    print folded"))
+        s.reply(":clear 2", "debug error: unknown breakpoint number\n")
+        s.reply(":clear 1")
+        s.reply(":breaks", "debug: no breakpoints\n")
+        s.reply(":break main.lobster:5", line_break_description(2, 5, "    print folded"))
+        s.reply(":clear all")
+        s.reply(":c")
+        s.exit("5\n")
+
+
+def line_step(binary):
+    with Session(binary, '''def first() -> int:
+    return 1
+def second() -> int:
+    return 2
+def run():
+    breakpoint()
+    print first() + second()
+    print first() + second()
+    print first() + second()
+    print "done"
+run()
+''') as s:
+        s.stopped("6 in run")
+        s.reply(":step")
+        s.stopped("7 in run", "step")
+        s.reply(":next")
+        s.stopped("8 in run", "step")
+        s.reply(":step")
+        s.stopped("2 in first", "step")
+        # The second callee has the same depth, but is not the frame where :next began.
+        s.reply(":next")
+        s.stopped("9 in run", "step")
+        s.reply(":step")
+        s.stopped("2 in first", "step")
+        s.reply(":finish")
+        s.stopped("10 in run", "step")
+        s.reply(":c")
+        s.exit("3\n3\n3\ndone\n")
+
+
+def line_pause(binary):
+    with Session(binary, '''def run():
+    while not exists_file("done"):
+        hot_reload()
+        pass()
+run()
+''') as s:
+        s.reply(":pause", "debug: pause requested\n")
+        s.stopped("4 in run", "pause")
+        s.reply(":next")
+        s.stopped("2 in run", "step")
+        Path("done").touch()
+        s.reply(":c")
+        s.exit("")
+
+    with Session(binary, '''def run():
+    breakpoint()
+    hot_reload()
+run()
+''') as s:
+        s.stopped("2 in run")
+        replace_source('def run(): print "reloaded"\nrun()\n')
+        s.reply(":reload", "debug: reload requested\n")
+        # The poll arms the pause in the last old statement, just before the leave.
+        s.send(":c", ":pause")
+        s.expect_err(PROMPT + "debug: pause requested\n" + PROMPT + RELOADED)
+        s.stopped("2 in __top_level_expression", "pause")
+        s.reply(":c")
+        s.exit("reloaded\n")
+
+
+def line_same_line(binary):
+    with Session(binary, '''def run():
+    var count = 0
+    breakpoint()
+    while count < 2: count++
+    for(3) i: if i >= 0: print i
+run()
+''') as s:
+        s.stopped("3 in run")
+        s.reply(":break main.lobster:4", line_break_description(1, 4, "    while count < 2: count++"))
+        s.reply(":break main.lobster:5", line_break_description(2, 5, "    for(3) i: if i >= 0: print i"))
+        s.reply(":c")
+        for count in range(3):
+            s.stopped("4 in run", "breakpoint 1")
+            s.reply(":p count", f"{count}\n")
+            s.reply(":c")
+        for _ in range(3):
+            s.stopped("5 in run", "breakpoint 2")
+            s.reply(":c")
+        s.exit("0\n1\n2\n")
+
+
+def line_arm_midline(binary):
+    with Session(binary, '''def before(n:int) -> bool:
+    if n == 0: breakpoint()
+    return true
+def run():
+    for(2) i:
+        if before(i): print i
+run()
+''') as s:
+        s.stopped("2 in before")
+        s.reply(":break main.lobster:6", line_break_description(1, 6, "        if before(i): print i"))
+        s.reply(":c")
+        s.stopped("6 in run", "breakpoint 1")
+        s.reply(":p i", "1\n")
+        s.reply(":c")
+        s.exit("0\n1\n")
+
+
+def line_reload(binary):
+    source = '''def hit():
+    print "old first"
+    print "old second"
+def run():
+    breakpoint()
+    hit()
+    while not exists_file("done"):
+        if hot_reload(): return
+run()
+'''
+    with Session(binary, source) as s:
+        s.stopped("5 in run")
+        old = line_break_description(1, 3, '    print "old second"')
+        new = line_break_description(1, 3, '    print "new first"')
+        s.reply(":break ./main.lobster:3", old)
+        s.reply(":c")
+        s.stopped("3 in hit", "breakpoint 1")
+        replace_source(source.replace('    print "old first"', '\n    print "new first"')
+                             .replace('    breakpoint()\n', ''))
+        s.send(":reload")
+        s.expect_err(QUEUED)
+        s.reply(":breaks", old)
+        s.reply(":c")
+        s.expect_err(RELOADED)
+        s.stopped("3 in hit", "breakpoint 1")
+        s.reply(":breaks", new)
+        Path("done").touch()
+        s.reply(":c")
+        s.exit("old first\nold second\nnew first\nold second\n")
+
+
+def line_restart(binary):
+    source = 'print "old startup"\nbreakpoint()\nprint "old target"\n'
+    with Session(binary, source) as s:
+        s.stopped("2 in __top_level_expression")
+        s.reply(":break main.lobster:3", line_break_description(1, 3, 'print "old target"'))
+        s.reply(":c")
+        s.stopped("3 in __top_level_expression", "breakpoint 1")
+        replace_source(source.replace("old", "new").replace("breakpoint()", "// no builtin stop"))
+        s.send(":restart", ":breaks")
+        s.expect_err(PROMPT + f"hot reload: pid {s.process.pid}\n")
+        s.stopped("3 in __top_level_expression", "breakpoint 1")
+        s.expect_err(line_break_description(1, 3, 'print "new target"') + PROMPT)
+        s.reply(":c")
+        s.exit("old startup\nnew startup\nnew target\n")
+
+
+def line_evaluation(binary):
+    with Session(binary, '''def run():
+    print "ready"
+    flush_output()
+    while not exists_file("done"):
+        if hot_reload(): return
+run()
+def later():
+    print "later"
+if command_line_arguments().length: later()
+''') as s:
+        s.reply(":break main.lobster:6", line_break_description(1, 6, "run()"))
+        s.reply(":break main.lobster:8", line_break_description(2, 8, '    print "later"'))
+        s.send("later()")
+        s.stopped("8 in later", "breakpoint 2")
+        s.reply(":bt", "#0 later main.lobster:8\n#1 __top_level_expression main.lobster:6\n")
+        s.reply(":c")
+        s.stopped("6 in __top_level_expression", "breakpoint 1")
+        Path("done").touch()
+        s.reply(":c")
+        s.exit("ready\nlater\nready\n")
+
+
+def line_return_if(binary):
+    with Session(binary, '''import quaternion
+breakpoint()
+print quat_from_orthonormal_basis(float3 { 1.0, 0.0, 0.0 },
+                                 float3 { 0.0, 1.0, 0.0 }, float3 { 0.0, 0.0, 1.0 })
+''') as s:
+        s.stopped("2 in __top_level_expression")
+        module = Path(binary).parent.parent / "modules/quaternion.lobster"
+        s.reply(":break quaternion.lobster:55",
+                line_break_description(1, 55, "    return if trace > 0.0:", file=module))
+        s.reply(":c")
+        s.expect_err("debug: stopped at quaternion.lobster:55 in quat_from_orthonormal_basis "
+                     "(breakpoint 1)\n" + PROMPT)
+        s.reply(":bt", "#0 quat_from_orthonormal_basis quaternion.lobster:55\n"
+                       "#1 __top_level_expression main.lobster:3\n")
+        s.reply(":step")
+        s.expect_err("debug: stopped at quaternion.lobster:56 in quat_from_orthonormal_basis "
+                     "(step)\n" + PROMPT)
+        s.reply(":c")
+        s.exit("quat{0.0, 0.0, 0.0, 1.0}\n")
+
+
+def line_multiline(binary):
+    source = '''def choose(n:int) -> int:
+    return switch n:
+        case 2: 4
+        default: 8
+
+def called(n:int) -> int:
+    return (
+        n + 1)
+
+def run(n:int):
+    var sum = 0
+    let value = (
+        called(n))
+    sum = (
+        value)
+    if (
+        sum == 2):
+        print(
+            choose(sum))
+    while (
+        sum < 3):
+        sum++
+    for(
+        sum) i:
+        print i
+    print sum
+breakpoint()
+run(
+    1)
+'''
+    with Session(binary, source) as s:
+        s.stopped("27 in __top_level_expression")
+        for number, line in enumerate((7, 12, 14, 16, 18, 20, 23), 1):
+            s.reply(f":break main.lobster:{line}",
+                    line_break_description(number, line, source.splitlines()[line - 1]))
+        s.reply(":step")
+        s.stopped("28 in __top_level_expression", "step")
+        for line, function, number in ((12, "run", 2), (7, "called", 1), (14, "run", 3),
+                                       (16, "run", 4), (18, "run", 5)):
+            s.reply(":c")
+            s.stopped(f"{line} in {function}", f"breakpoint {number}")
+        s.reply(":step")
+        s.stopped("2 in choose", "step")
+        s.reply(":bt", "#0 choose main.lobster:2\n#1 run main.lobster:18\n"
+                       "#2 __top_level_expression main.lobster:28\n")
+        for line, number in ((20, 6), (20, 6), (23, 7)):
+            s.reply(":c")
+            s.stopped(f"{line} in run", f"breakpoint {number}")
+        s.reply(":c")
+        s.exit("4\n0\n1\n2\n3\n")
+
+
+def line_condition_structs(binary):
+    with Session(binary, '''struct Pair:
+    gate:int
+    text:string
+let pairs = [Pair { 1, "live" }]
+def run():
+    let local = pairs[0]
+    breakpoint()
+    for(2) i:
+        print local.gate + i
+run()
+''') as s:
+        s.stopped("7 in run")
+        for number, path in enumerate(("local", "pairs[0]"), 1):
+            s.reply(f":break main.lobster:9 if {path}",
+                    line_break_description(number, 9, "        print local.gate + i", path))
+        s.reply(":c")
+        for number in (1, 2):
+            s.expect_err(f"debug error: breakpoint {number} condition: condition has no truth value\n"
+                         + PROMPT)
+        s.exit("1\n2\n")
+
+
+def check_line_reload_step(binary, command):
+    with Session(binary, '''def run():
+    breakpoint()
+    if hot_reload(): return
+run()
+''') as s:
+        s.stopped("2 in run")
+        replace_source('def run(): print "reloaded"\nrun()\n')
+        s.reply(":reload", "debug: reload requested\n")
+        for _ in range(2):
+            s.reply(":step")
+            s.stopped("3 in run", "step")
+        s.reply(command)
+        s.expect_err(RELOADED)
+        s.stopped("2 in __top_level_expression", "step")
+        assert not OUT.read_text()
+        s.reply(":c")
+        s.exit("reloaded\n")
+
+
+def line_reload_next(binary):
+    check_line_reload_step(binary, ":next")
+
+
+def line_reload_finish(binary):
+    check_line_reload_step(binary, ":finish")
+
+
+def check_line_evaluation_step(binary, command):
+    with Session(binary, '''def probe() -> int:
+    return 5
+def run():
+    while not exists_file("done"):
+        if hot_reload(): return
+run()
+if command_line_arguments().length: print probe()
+''') as s:
+        s.reply(":break main.lobster:2", line_break_description(1, 2, "    return 5"))
+        s.send("probe()")
+        s.stopped("2 in probe", "breakpoint 1")
+        s.reply(":clear all")
+        s.reply(command)
+        s.stopped("6 in __top_level_expression", "step")
+        assert OUT.read_text() == "5\n"
+        Path("done").touch()
+        s.reply(":c")
+        s.exit("5\n")
+
+
+def line_evaluation_next(binary):
+    check_line_evaluation_step(binary, ":next")
+
+
+def line_evaluation_finish(binary):
+    check_line_evaluation_step(binary, ":finish")
+
+
+def line_restart_step(binary):
+    with Session(binary, '''def run():
+    if hot_reload(): return
+    breakpoint()
+    hot_reload()
+run()
+''') as s:
+        s.stopped("3 in run")
+        s.reply(":step")
+        s.stopped("4 in run", "step")
+        replace_source('print "restarted"\n')
+        s.send(":next", ":restart")
+        s.expect_err(PROMPT + "debug: pending step or pause cancelled by restart\n" + PROMPT
+                     + f"hot reload: pid {s.process.pid}\n")
+        s.exit("restarted\n")
+
+
+def line_no_breaks(binary):
+    with Session(binary, '''def run(n:int):
+    var count = 0
+    for(n) i:
+        count += i
+    print count
+run(1000)
+''') as s:
+        plain = subprocess.run([binary, str(SOURCE)], capture_output=True, text=True, check=True)
+        assert plain.stderr == ""
+        s.exit(plain.stdout)
+
+
 if __name__ == "__main__":
     binary, case = sys.argv[1:]
     if case.startswith("error-"):

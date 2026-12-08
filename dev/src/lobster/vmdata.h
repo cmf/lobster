@@ -1232,6 +1232,10 @@ struct VM : VMBase {
         #if LOBSTER_FRAME_PROFILER_FUNCTIONS
             ___tracy_c_zone_context ctx;
         #endif
+        // Last armed statement in this activation, not the most recent callee's.
+        Line debug_line { -1, -1 };
+        int debug_site = -1;
+        int debug_position = -1;  // Saved while a callee is active.
     };
     vector<FunStack> fun_id_stack;
     #if LOBSTER_FRAME_PROFILER
@@ -1255,6 +1259,10 @@ public:
     bool hot_reload_pending = false;
     bool hot_reload_left = false;
     bool hot_reload_quit = false;
+    // A generated C branch reads this field only in debugger sessions.
+    int debug_armed = 0;
+    int debug_position = -1;  // Current hook site on a line with multiple statements.
+    size_t debug_step_depth = 0;
     // The ordinal of the next top-level statement to run.
     int hot_reload_resume = 0;
 

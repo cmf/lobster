@@ -11,7 +11,7 @@ inline Node *HotReloadStatement(Node *node, bool last) {
     return last ? AssertIs<Return>(node)->child : node;
 }
 
-inline bool HotReloadDeclaration(Node *node) {
+inline bool HotReloadDeclaration(const Node *node) {
     auto def = Is<Define>(node);
     return Is<EnumRef>(node) || Is<GUDTRef>(node) || Is<UDTRef>(node) || Is<FunRef>(node) ||
            (def && def->tsids.size() == 1 && def->tsids[0].sid->constprop);

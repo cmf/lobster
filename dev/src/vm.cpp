@@ -1217,7 +1217,14 @@ void CRtAssertFailed(VM *vm, int line, int fileidx, LString *text) {
 }
 void CRtRestoreBackup(VM *vm, int i) { RestoreBackup(*vm, i); }
 int CRtGetTypeSwitchID(VM *vm, LObject *self, int vtable_idx) { return GetTypeSwitchID(*vm, self, vtable_idx); }
-void CRtPushFunId(VM *vm, const int *id, StackPtr locals) { PushFunId(*vm, id, locals); }
+void CRtPushFunId(VM *vm, const int *id, StackPtr locals) {
+    #if VM_JIT_MODE && !defined(_WIN32)
+        if (vm->vma.debug_session && !vm->fun_id_stack.empty()) {
+            vm->fun_id_stack.back().debug_position = std::exchange(vm->debug_position, -1);
+        }
+    #endif
+    PushFunId(*vm, id, locals);
+}
 void CRtPopFunId(VM *vm) {
     #if VM_JIT_MODE && !defined(_WIN32)
         // A second call within the same statement must see the caller's location, not
@@ -1225,6 +1232,13 @@ void CRtPopFunId(VM *vm) {
         if (vm->vma.debug_session) {
             auto &frame = vm->fun_id_stack.back();
             vm->last = { frame.line, frame.fileidx };
+            auto size = vm->fun_id_stack.size();
+            // A new callee at this depth is not the frame the step targets. If the
+            // last frame leaves, stop at the first statement when execution resumes.
+            if (vm->debug_step_depth == size) {
+                vm->debug_step_depth = size > 1 ? size - 1 : std::numeric_limits<size_t>::max();
+            }
+            vm->debug_position = size > 1 ? vm->fun_id_stack[size - 2].debug_position : -1;
         }
     #endif
     PopFunId(*vm);
@@ -1341,6 +1355,9 @@ const void *vm_ops_jit_table[] = {
     "RtHotReloadShouldRun", (void *)&CRtHotReloadShouldRun,
     "RtHotReloadComplete", (void *)&CRtHotReloadComplete,
     "RtHotReloadLeft", (void *)&CRtHotReloadLeft,
+    #ifndef _WIN32
+    "RtDebugLine", (void *)&DebugLineHook,
+    #endif
     "RtAbort", (void *)&CRtAbort,
     "RtIDiv", (void *)&CRtIDiv,
     "RtIMod", (void *)&CRtIMod,

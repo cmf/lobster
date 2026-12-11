@@ -339,7 +339,8 @@ string Compile(NativeRegistry &nfr, string_view fn, string_view stringsource,
     Parser parser(nfr, lex, st);
     vector<optional<size_t>> statement_starts;
     if (opts.hot_reload_info) parser.hot_reload_starts = &statement_starts;
-    parser.debug_scopes = opts.hot_reload && opts.runtime_checks >= RUNTIME_DEBUGGER;
+    parser.debug_scopes = RuntimeErrorDump(opts.runtime_checks) ||
+                          (opts.hot_reload && opts.runtime_checks >= RUNTIME_DEBUGGER);
     parser.Parse();
     // Each pass recovers from its errors and collects them (see Lex::Report), and assumes
     // the ones before it had none.
@@ -452,7 +453,7 @@ pair<string, iint> RunJIT(NativeRegistry &nfr, string_view fn,
                          " (seconds): ", SecondsSinceStart() - start_time);
                 if (ropts.compile_only) return true;
                 auto vmmeta = (const VMMetaData *)exports[4];
-                if (!vmmeta || vmmeta->code_version != LOBSTER_CODE_FORMAT_VERSION)
+                if (!vmmeta || !SupportsCodeFormat(vmmeta->code_version))
                     THROW_OR_ABORT("code is from a different version of Lobster");
                 auto vmargs = VMArgs {
                     nfr, string(fn), vmmeta,
@@ -709,7 +710,8 @@ extern "C" int RunCompiledCodeMain(int argc, const char *const *argv, const VMMe
                                    const lobster::fun_base_t *vtables,
                                    const lobster::object_dec_t *object_decs,
                                    lobster::LString **const_strings,
-                                   void *custom_pre_init, const char *aux_src_path) {
+                                   void *custom_pre_init, const char *aux_src_path,
+                                   int runtime_checks) {
     #ifdef _MSC_VER
         _CrtSetDbgFlag(_CRTDBG_ALLOC_MEM_DF | _CRTDBG_LEAK_CHECK_DF);
         InitUnhandledExceptionFilter(argc, (char **)argv);
@@ -741,7 +743,7 @@ extern "C" int RunCompiledCodeMain(int argc, const char *const *argv, const VMMe
             const_strings,
             nullptr,
             false,
-            RUNTIME_ASSERT
+            runtime_checks
         };
         for (int arg = 1; arg < argc; arg++) { vmargs.program_args.push_back(argv[arg]); }
         lobster::VMAllocator vma(std::move(vmargs));

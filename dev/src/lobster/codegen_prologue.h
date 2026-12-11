@@ -537,7 +537,8 @@ struct CodeGenPrologue : virtual CodeGenBase {
         if (cpp) sd += "static ";
         else if (!mir) sd += "extern ";
         sd += "const VMMetaData vmmeta = {\n";
-        append(sd, "    ", LOBSTER_CODE_FORMAT_VERSION, ",\n");
+        append(sd, "    ", RuntimeErrorDump(runtime_checks) ? LOBSTER_CODE_FORMAT_VERSION_DUMP_SCOPES
+                                                           : LOBSTER_CODE_FORMAT_VERSION, ",\n");
         append(sd, "    { (const type_elem_t *)type_table, ", type_table.size(), " },\n");
         append(sd, "    { file_names, ", parser.lex.filenames.size(), " },\n");
         append(sd, "    { function_names, ", st.functiontable.size(), " },\n");
@@ -571,7 +572,9 @@ struct CodeGenPrologue : virtual CodeGenBase {
             if (custom_pre_init_name != "nullptr") append(sd, "    void ", custom_pre_init_name, "(lobster::NativeRegistry &);\n");
             sd += "    return RunCompiledCodeMain(argc, argv, ";
             append(sd, "&vmmeta, vtables, object_decs, const_strings, ", custom_pre_init_name,
-                   ", \"\");\n}\n");
+                   ", \"\"");
+            if (runtime_checks != RUNTIME_ASSERT) append(sd, ", ", runtime_checks);
+            sd += ");\n}\n";
         }
     }
 };

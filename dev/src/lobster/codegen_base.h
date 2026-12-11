@@ -92,8 +92,8 @@ struct CodeGenBase {
     vector<int> breaks;
     vector<const Node *> node_context;
     int runtime_checks;
-    // --hot-reload with --runtime-debugger. Only this mode emits the scope table and the
-    // extra line updates that :locals relies on, see GenDebugScopes.
+    // --hot-reload with --runtime-debugger. Only this mode emits the line hooks and
+    // gives the text debugger write access to scalar slots.
     bool debug_session;
     // See --rcstats: what the inc/dec being emitted is for (rc_tag groups sites, rc_extra
     // details one), and whether to leave the one being emitted uncounted because it is

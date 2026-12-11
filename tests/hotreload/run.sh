@@ -144,14 +144,20 @@ engine_debugger_test() (
     mkdir "$dir" && cd "$dir" || exit 1
     output="$dir/out"
     case "$1" in
-        engine-no-dump)
+        engine-no-dump|engine-dump)
+            level=debugger
+            [ "$1" != engine-dump ] || level=debugger-dump
             printf '%s\n' 'assert command_line_arguments().length' > main.lobster
-            launch "$bin" --runtime-debugger-dump main.lobster
+            launch "$bin" "--runtime-$level" main.lobster
             status=0
             finish || status=$?
-            [ "$status" -eq 1 ] &&
-                grep -Fq 'assertion failed:' "$output" &&
-                [ -z "$(find . -name 'crash_stack_trace_memory_dump_*.flex')" ] ;;
+            [ "$status" -eq 1 ] && grep -Fq 'assertion failed:' "$output" || exit 1
+            set -- crash_stack_trace_memory_dump_*.flex
+            if [ "$level" = debugger-dump ]; then
+                [ "$#" -eq 1 ] && [ -s "$1" ]
+            else
+                [ ! -e "$1" ]
+            fi ;;
         engine-worker-always|engine-worker-true)
             case "$1" in
                 engine-worker-always) call='breakpoint()' ;;
@@ -878,7 +884,7 @@ fi
 # The regular driver expects an engine-off binary. --engine also tests the debugger's text
 # fallback when the engine is present but has no main window.
 if [ "${2:-}" = --engine ]; then
-    tests="engine-no-dump engine-worker-always engine-worker-true $debugger_tests"
+    tests="engine-no-dump engine-dump engine-worker-always engine-worker-true $debugger_tests"
 else
     tests="state builtin $(seq 1 123) $terminal_tests debug-always debug-true debug-false
            debug-error debug-frame debug-frame-error $debugger_tests"

@@ -111,7 +111,8 @@ extern "C" int RunCompiledCodeMain(int argc, const char *const *argv, const VMMe
                                    const lobster::fun_base_t *vtables,
                                    const lobster::object_dec_t *object_decs,
                                    lobster::LString **const_strings,
-                                   void *custom_pre_init, const char *aux_src_path);
+                                   void *custom_pre_init, const char *aux_src_path,
+                                   int runtime_checks = RUNTIME_ASSERT);
 
 // The builtin function reference, see builtindoc.cpp.
 extern void DumpBuiltinNames(NativeRegistry &nfr);

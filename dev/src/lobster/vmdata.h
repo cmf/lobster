@@ -1021,6 +1021,10 @@ enum {
     RUNTIME_DEBUGGER_DUMP  // --runtime-debugger-dump: saves dump, the debugger afterwards on errors.
 };
 
+inline bool RuntimeErrorDump(int level) {
+    return level == RUNTIME_DEBUG_DUMP || level == RUNTIME_DEBUGGER_DUMP;
+}
+
 // Generated C and C++ both provide these tables directly. Unlike std::span, this has an
 // explicit layout that the C declarations in CodeGen::Prologue can mirror.
 template<typename T> struct VMSpan {
@@ -1040,6 +1044,13 @@ using VMString = const char *;
 
 // Bump when the generated C or the metadata layout changes incompatibly.
 const int LOBSTER_CODE_FORMAT_VERSION = 30;
+// Only dump-level code has these frame records outside a hot reload debugger session.
+const int LOBSTER_CODE_FORMAT_VERSION_DUMP_SCOPES = 31;
+
+inline bool SupportsCodeFormat(int version) {
+    return version == LOBSTER_CODE_FORMAT_VERSION ||
+           version == LOBSTER_CODE_FORMAT_VERSION_DUMP_SCOPES;
+}
 
 struct VMEnumVal {
     VMString name;
@@ -1365,9 +1376,15 @@ public:
     typedef function<void(VM &, string_view_nt, const TypeInfo &, Value *)> DumperFun;
     void DumpVar(Value *locals, int idx, int &j, int &jl, const DumperFun &dump);
     void DumpStackFrame(const int *fip, Value *locals, const DumperFun &dump);
+    const FunStack &DebugFrame(size_t index) const;
+    Line DebugLine(size_t index) const;
+    using DebugVarVisitor = function<void(string_view, const TypeInfo &, Value *,
+                                           bool borrowed, bool shadowed, bool global)>;
+    void DebugVisibleVars(size_t index, const DebugVarVisitor &visit);
+    optional<string_view> DebugFrameLocals(size_t index, const DumperFun &dump);
     string DumpFileLine(int fileidx, int line);
     pair<string, const int *> DumpStackFrameStart(const int *fip, int fileidx, int line);
-    void DumpStackTrace(string &sd, bool python_ordering);
+    void DumpStackTrace(string &sd, bool python_ordering, bool safe_locals = false);
     void DumpStackTraceMemory(const string &);
 
     void DumpVal(RefObj *ro, const char *prefix);

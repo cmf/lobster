@@ -19,6 +19,12 @@
 #include "lobster/debugger.h"
 #include "lobster/lobsterreader.h"
 
+#ifdef _WIN32
+    #include <process.h>
+#else
+    #include <unistd.h>
+#endif
+
 namespace lobster {
 
 bool g_rcstats_enabled = false;
@@ -548,8 +554,81 @@ void VM::DumpStackFrame(const int *fip, Value *locals, const DumperFun &dump) {
     }
     for (int j = 0, jld = 0; j < ndef;) {
         auto i = *(defvars + j);
-        DumpVar(locals + jla, i, j, jld, dump);
+        DumpVar(jla ? locals + jla : locals, i, j, jld, dump);
     }
+}
+
+const VM::FunStack &VM::DebugFrame(size_t index) const {
+    return fun_id_stack[fun_id_stack.size() - 1 - index];
+}
+
+// The frame's current statement: for a caller, the statement of its call.
+Line VM::DebugLine(size_t index) const {
+    if (!index) return last;
+    auto &callee = DebugFrame(index - 1);
+    return { callee.line, callee.fileidx };
+}
+
+// Visit only initialized, in-scope slots. A visitor can refuse a slot without reading it.
+void VM::DebugVisibleVars(size_t index, const DebugVarVisitor &visit) {
+    // A runnable pak may have been compiled without scope or borrow records.
+    // Without them, no local is known to be visible and safe to read.
+    if (!vma.debug_session && vma.meta->code_version != LOBSTER_CODE_FORMAT_VERSION_DUMP_SCOPES)
+        return;
+    // A newer activation can replace the VM-wide slots of captured variables.
+    set<const Value *> newer_slots;
+    for (size_t i = 0; i < index; i++) {
+        auto &frame = DebugFrame(i);
+        DumpStackFrame(frame.funstartinfo + 1, frame.locals,
+            [&](VM &, string_view_nt, const TypeInfo &, Value *x) { newer_slots.insert(x); });
+    }
+    auto &frame = DebugFrame(index);
+    auto fip = frame.funstartinfo + 1;
+    auto nargs = *fip++;
+    auto args = fip;
+    fip += nargs;
+    auto ndef = *fip++;
+    auto defs = fip;
+    auto scopes = defs + ndef;
+    auto borrowed = scopes + ndef * 3;
+    auto dump = [&](Value *locals, int slot, int &j, int &jl, bool visible, bool borrow) {
+        DumpVar(locals, slot, j, jl, [&](VM &, string_view_nt name, const TypeInfo &type,
+                                        Value *x) {
+            if (visible) visit(name.sv, type, x, borrow, newer_slots.count(x) != 0,
+                               vma.meta->specidents[slot].global != 0);
+        });
+    };
+    // Parameters are always set.
+    int jl = 0;
+    for (int j = 0; j < nargs;) dump(frame.locals, args[j], j, jl, true, borrowed[j]);
+    // This slot can still hold a value from an earlier activation of the scope.
+    auto loc = DebugLine(index);
+    for (int j = 0, jd = 0; j < ndef;) {
+        auto scope = scopes + j * 3;
+        bool visible = scope[1] >= 0 && scope[0] == loc.fileidx && scope[1] < loc.line &&
+                       loc.line <= scope[2];
+        dump(jl ? frame.locals + jl : frame.locals, defs[j], j, jd, visible, borrowed[nargs + j]);
+    }
+}
+
+// Decide for the whole frame before any formatter reads a value. A null slot means borrowed.
+optional<string_view> VM::DebugFrameLocals(size_t index, const DumperFun &dump) {
+    struct Slot {
+        string_view name;
+        const TypeInfo *type;
+        Value *value;
+    };
+    vector<Slot> slots;
+    optional<string_view> refused;
+    DebugVisibleVars(index, [&](string_view name, const TypeInfo &type, Value *x,
+                                bool borrowed, bool shadowed, bool) {
+        if (refused) return;
+        if (shadowed && !borrowed) refused = name;
+        else slots.push_back({ name, &type, borrowed ? nullptr : x });
+    });
+    if (!refused) for (auto &slot : slots)
+        dump(*this, string_view_nt(slot.name), *slot.type, slot.value);
+    return refused;
 }
 
 string VM::DumpFileLine(int fileidx, int line) {
@@ -587,23 +666,20 @@ optional<DebugAction> DebugPoll(VM &, DebugStopKind) {
 #endif
 
 DebugAction DebugStop(VM &vm, string_view reason, DebugStopKind kind) {
-    bool active = vm.vma.debug_session;
-    bool dump = kind == DebugStopKind::Error && vm.vma.runtime_checks >= RUNTIME_DEBUGGER_DUMP;
-    if (active) {
+    if (vm.vma.debug_session) {
         if (vm.is_worker) return DebugAction::Continue;
-        if (dump) vm.DumpStackTraceMemory(vm.errmsg);
         #if VM_JIT_MODE && !defined(_WIN32)
             if (vm.hot_reload_session) return DebugSessionStop(vm, reason, kind, debugger_window);
         #endif
     }
     if (debugger_window) {
-        if (auto action = debugger_window(vm, reason, kind, dump && !active)) return *action;
+        if (auto action = debugger_window(vm, reason, kind, false)) return *action;
     }
     return DebugAction::Continue;
 }
 
 // See also imbind.cpp:DumpStackTrace and VM::DumpStackTraceMemory()
-void VM::DumpStackTrace(string &sd, bool python_ordering) {
+void VM::DumpStackTrace(string &sd, bool python_ordering, bool safe_locals) {
     if (fun_id_stack.empty()) {
         // We don't have a stack trace, but maybe this minimum information will be better
         // than nothing:
@@ -619,7 +695,9 @@ void VM::DumpStackTrace(string &sd, bool python_ordering) {
         append(sd, "        ", name);
         append(sd, " = ");
         PrintPrefs minipp { 1, 20, true, -1 };
-        if (RTIsStruct(ti.t)) {
+        if (!x) {
+            sd += "<borrowed>";
+        } else if (RTIsStruct(ti.t)) {
             vm.StructToString(sd, minipp, ti, x);
         } else {
             x->ToString(vm, sd, ti, minipp);
@@ -631,11 +709,14 @@ void VM::DumpStackTrace(string &sd, bool python_ordering) {
     if (!python_ordering) {
         auto cur_fileidx = last.fileidx;
         auto cur_line = last.line;
+        size_t index = 0;
         for (auto &funstackelem : reverse(fun_id_stack)) {
             auto [name, fip] =
                 DumpStackFrameStart(funstackelem.funstartinfo, cur_fileidx, cur_line);
             append(sd, "in function ", name, "\n");
-            DumpStackFrame(fip, funstackelem.locals, dumper);
+            if (safe_locals) DebugFrameLocals(index, dumper);
+            else DumpStackFrame(fip, funstackelem.locals, dumper);
+            index++;
             cur_fileidx = funstackelem.fileidx;
             cur_line = funstackelem.line;
         }
@@ -662,10 +743,8 @@ void VM::DumpStackTrace(string &sd, bool python_ordering) {
 
 // See also imbind.cpp:DumpStackTrace and VM::DumpStackTrace()
 void VM::DumpStackTraceMemory(const string &err) {
-    if (fun_id_stack.empty()) {
-        // We don't have a stack trace.
-        return;
-    }
+    // A dump-level error still needs a report if the code has no frame table.
+    if (fun_id_stack.empty() && !RuntimeErrorDump(vma.runtime_checks)) return;
     // We're going to be dumping as much as possible of the memory of the program along with
     // the stack trace. To this end we're using the FlexBuffers dumper which already can deal with
     // cycles etc, so it will output max 1 copy of each data structure.
@@ -682,7 +761,9 @@ void VM::DumpStackTraceMemory(const string &err) {
     DumperFun dumper = [&fbc](VM &vm, string_view_nt name, const TypeInfo &ti, Value *x) {
         {
             fbc.builder.Key(name.data(), name.size());
-            if (RTIsStruct(ti.t)) {
+            if (!x) {
+                fbc.builder.String("<borrowed>");
+            } else if (RTIsStruct(ti.t)) {
                 vm.StructToFlexBuffer(fbc, ti, x, false);
             } else {
                 x->ToFlexBuffer(fbc, ti.t, {}, Value(0));
@@ -694,12 +775,15 @@ void VM::DumpStackTraceMemory(const string &err) {
     fbc.builder.String(err);
     auto cur_fileidx = last.fileidx;
     auto cur_line = last.line;
+    size_t index = 0;
     for (auto &funstackelem : reverse(fun_id_stack)) {
         auto vstart2 = fbc.builder.StartVector();
         auto [name, fip] = DumpStackFrameStart(funstackelem.funstartinfo, cur_fileidx, cur_line);
         fbc.builder.String(name);
         auto mstart = fbc.builder.StartMap();
-        DumpStackFrame(fip, funstackelem.locals, dumper);
+        if (RuntimeErrorDump(vma.runtime_checks)) DebugFrameLocals(index, dumper);
+        else DumpStackFrame(fip, funstackelem.locals, dumper);
+        index++;
         fbc.builder.EndMap(mstart);
         fbc.builder.EndVector(vstart2, false, false);
         cur_fileidx = funstackelem.fileidx;
@@ -707,14 +791,36 @@ void VM::DumpStackTraceMemory(const string &err) {
     }
     fbc.builder.EndVector(vstart, false, false);
     fbc.builder.Finish();
-    auto fn = cat("crash_stack_trace_memory_dump_", GetDateTime(), ".flex");
+    // The process id and a count keep errors in the same second (workers, several runs)
+    // from replacing each other's dump.
+    static std::atomic<int> dump_count = 0;
+    #ifdef _WIN32
+        auto pid = _getpid();
+    #else
+        auto pid = (int)getpid();
+    #endif
+    auto fn = cat("crash_stack_trace_memory_dump_", GetDateTime(), "_", pid, "_", dump_count++,
+                  ".flex");
     auto contents =
         string_view((char *)fbc.builder.GetBuffer().data(), fbc.builder.GetBuffer().size());
-    if (WriteFile(fn, true, contents, false)) {
-        LOG_PROGRAM(fn + " written succesfully");
-    } else {
-        LOG_ERROR(fn + " failed to write!")
+    // The program's folder, else the working folder, else the temp folder.
+    std::error_code ec;
+    vector<std::filesystem::path> dirs;
+    dirs.push_back(std::filesystem::absolute(GetMainWriteDir(), ec));
+    dirs.push_back(std::filesystem::current_path(ec));
+    dirs.push_back(std::filesystem::temp_directory_path(ec));
+    string tried;
+    for (auto &dir : dirs) {
+        if (dir.empty()) continue;
+        auto path = (dir / fn).string();
+        if (tried.find(path) != string::npos) continue;
+        if (WriteFile(path, true, contents, true)) {
+            LOG_PROGRAM(path + " written succesfully");
+            return;
+        }
+        append(tried, "\n    ", path);
     }
+    LOG_ERROR(fn + " failed to write! tried:" + tried)
 
     #ifdef USE_EXCEPTION_HANDLING
     } catch (string &) {
@@ -740,17 +846,14 @@ Value VM::Error(string err) {
         ErrorBase(err);
     } else {
         ErrorBase(err);
-        if (vma.runtime_checks >= RUNTIME_DEBUGGER) {
+        auto dump = RuntimeErrorDump(vma.runtime_checks);
+        if (dump) DumpStackTraceMemory(vma.runtime_checks == RUNTIME_DEBUG_DUMP ? err : errmsg);
+        if (vma.runtime_checks >= RUNTIME_DEBUGGER && !(dump && is_worker)) {
             if (DebugStop(*this, err, DebugStopKind::Error) == DebugAction::Quit) {
                 NormalExit("Program terminated by debugger");
             }
         }
-        #if LOBSTER_ENGINE
-            else if (vma.runtime_checks >= RUNTIME_DEBUG_DUMP) {
-                DumpStackTraceMemory(err);
-            }
-        #endif
-        DumpStackTrace(errmsg, false);
+        DumpStackTrace(errmsg, false, dump);
     }
     UnwindOnError();
 }
@@ -1226,12 +1329,16 @@ void CRtPushFunId(VM *vm, const int *id, StackPtr locals) {
     PushFunId(*vm, id, locals);
 }
 void CRtPopFunId(VM *vm) {
+    // The rest of the caller's statement, and a second call in it, must see the caller's
+    // location, not the last statement of the callee that just returned. Only code with
+    // debug records relies on it, see CodeGen::GenStatDebug.
+    if (vm->vma.debug_session ||
+        vm->vma.meta->code_version == LOBSTER_CODE_FORMAT_VERSION_DUMP_SCOPES) {
+        auto &frame = vm->fun_id_stack.back();
+        vm->last = { frame.line, frame.fileidx };
+    }
     #if VM_JIT_MODE && !defined(_WIN32)
-        // A second call within the same statement must see the caller's location, not
-        // the last statement of the callee that just returned.
         if (vm->vma.debug_session) {
-            auto &frame = vm->fun_id_stack.back();
-            vm->last = { frame.line, frame.fileidx };
             auto size = vm->fun_id_stack.size();
             // A new callee at this depth is not the frame the step targets. If the
             // last frame leaves, stop at the first statement when execution resumes.

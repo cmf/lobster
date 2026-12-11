@@ -41,7 +41,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
     Types f_ret_types;
     vector<int> f_args;
     vector<int> f_defs;
-    // In a debugger session, per slot of f_defs: the file and last line of its declaration
+    // With debug scopes, per slot of f_defs: the file and last line of its declaration
     // and the last statement line of its scope (a line of -1: unknown), see DebugLocals.
     vector<int> f_def_scopes;
     // After the scope table, one borrowed-reference bit per argument and local slot.
@@ -272,8 +272,8 @@ struct CodeGenFunctions : virtual CodeGenBase {
             funstarttables.insert(funstarttables.end(), f_args.begin(), f_args.end());
             funstarttables.push_back((int)f_defs.size());
             funstarttables.insert(funstarttables.end(), f_defs.begin(), f_defs.end());
-            // Trailing data, which VM::DumpStackFrame does not read.
-            if (debug_session) {
+            // Trailing data for VM::DebugVisibleVars.
+            if (parser.debug_scopes) {
                 assert(f_def_scopes.size() == f_defs.size() * 3);
                 funstarttables.insert(funstarttables.end(), f_def_scopes.begin(),
                                       f_def_scopes.end());
@@ -333,6 +333,10 @@ struct CodeGenFunctions : virtual CodeGenBase {
             if (sids[varidx].used_as_freevar) CopyValue(fb, Global(varidx), f_arg_places[i]);
         }
         if (runtime_checks >= RUNTIME_STACK_TRACE && f_function_idx < CODEGEN_SPECIAL_FUNCTION_ID_START) {
+            // The caller's location again, as the JIT's PopFunId restores it for this code.
+            if (cpp && parser.debug_scopes) {
+                fb += "    vm.last = { vm.fun_id_stack.back().line, vm.fun_id_stack.back().fileidx };\n";
+            }
             append(fb, "    PopFunId(vm);\n");
         }
         if (!f_ret_types.empty()) fb += "    return ret;\n";
@@ -393,7 +397,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
     }
 
     void GenStatDebug(const Node *c, const Block &block, size_t index) {
-        if (debug_session && !cpp) {
+        if (parser.debug_scopes) {
             auto &lines = block.debug_statement_lines;
             auto &line = index < lines.size() ? lines[index] : c->line;
             auto ret = Is<Return>(c);
@@ -406,7 +410,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
                 Is<ForLoopElem>(def->child) || Is<ForLoopCounter>(def->child)))) {
                 Flush();
                 GenLineDebug(line);
-                GenDebugLineHook(line);
+                if (debug_session && !cpp) GenDebugLineHook(line);
                 return;
             }
             if (Is<While>(stmt)) {
@@ -424,7 +428,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
     // blocks) is not in the range.
     void GenDebugScopes(SubFunction &sf) {
         f_def_scopes.clear();
-        if (!debug_session) return;
+        if (!parser.debug_scopes) return;
         // The file, the last line of the declaration, and the end of its scope.
         map<const SpecIdent *, std::array<int, 3>> scopes;
         sf.sbody->Iterate([&](Node *n) {
@@ -507,7 +511,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
                     continue;
                 }
                 auto n = ValWidth(arg.sid->type);
-                if (debug_session) {
+                if (parser.debug_scopes) {
                     f_debug_borrows.insert(f_debug_borrows.end(), n,
                         IsRefNil(arg.sid->type->t) && IsBorrow(arg.sid->lt));
                 }
@@ -581,7 +585,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
             auto next = Label();
             append(cb, "    if (!RtHotReloadShouldRun(vm, ", ordinal, ")) goto block", next,
                    ";\n");
-            GenStatDebug(debug_session ? stmt : c, *sf.sbody, i);
+            GenStatDebug(parser.debug_scopes ? stmt : c, *sf.sbody, i);
             if (!Is<DefaultVal>(stmt)) Gen(stmt, 0);
             assert(!tstack_size);
             Flush();
@@ -626,7 +630,7 @@ struct CodeGenFunctions : virtual CodeGenBase {
         }
         // The rest of the enclosing statement, such as a loop condition or a call after this
         // block, is outside the scope of this block's locals. See GenDebugScopes.
-        if (debug_session && stat_line.line >= 0) GenLineDebug(stat_line);
+        if (parser.debug_scopes && stat_line.line >= 0) GenLineDebug(stat_line);
     }
 
     void Generate(const Seq &node, size_t retval) {

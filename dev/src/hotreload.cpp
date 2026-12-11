@@ -278,7 +278,7 @@ struct ReloadProgram {
         object_decs = (object_dec_t *)exports[2];
         constant_strings = (LString **)exports[3];
         meta = (const VMMetaData *)exports[4];
-        if (!meta || meta->code_version != LOBSTER_CODE_FORMAT_VERSION)
+        if (!meta || !SupportsCodeFormat(meta->code_version))
             return "code is from a different version of Lobster";
         return {};
     }
@@ -725,17 +725,6 @@ struct HotReloadSession {
     }
 };
 
-static const VM::FunStack &DebugFrame(const VM &vm, size_t index) {
-    return vm.fun_id_stack[vm.fun_id_stack.size() - 1 - index];
-}
-
-// The frame's current statement: for a caller, the statement of its call.
-static Line DebugLine(const VM &vm, size_t index) {
-    if (!index) return vm.last;
-    auto &callee = DebugFrame(vm, index - 1);
-    return { callee.line, callee.fileidx };
-}
-
 static Line DebugSourceLocation(const ReloadProgram &program, Line loc) {
     if (program.evaluation && loc.fileidx == 0 && loc.line > program.evaluation_line) loc.line--;
     return loc;
@@ -743,7 +732,7 @@ static Line DebugSourceLocation(const ReloadProgram &program, Line loc) {
 
 static string DebugLocation(const VM &vm, size_t index) {
     auto &meta = *vm.vma.meta;
-    Line loc = DebugLine(vm, index);
+    Line loc = vm.DebugLine(index);
     // The evaluated line was compiled into the main file before the running statement.
     // The evaluated line itself reports the running statement's line.
     auto &session = *vm.hot_reload_session;
@@ -758,46 +747,8 @@ static string DebugLocation(const VM &vm, size_t index) {
 static string_view DebugFunction(const VM &vm, size_t index) {
     auto &meta = *vm.vma.meta;
     if (vm.fun_id_stack.empty()) return "program";
-    auto sf_idx = *DebugFrame(vm, index).funstartinfo;
+    auto sf_idx = *vm.DebugFrame(index).funstartinfo;
     return meta.function_names[meta.subfunctions_to_function[sf_idx]];
-}
-
-// Visit only initialized, in-scope slots. A visitor can refuse a slot without reading it.
-static void DebugVisibleVars(VM &vm, size_t index, const auto &visit) {
-    // A newer activation can replace the VM-wide slots of captured variables.
-    set<const Value *> newer_slots;
-    for (size_t i = 0; i < index; i++) {
-        auto &frame = DebugFrame(vm, i);
-        vm.DumpStackFrame(frame.funstartinfo + 1, frame.locals,
-            [&](VM &, string_view_nt, const TypeInfo &, Value *x) { newer_slots.insert(x); });
-    }
-    auto &frame = DebugFrame(vm, index);
-    auto fip = frame.funstartinfo + 1;
-    auto nargs = *fip++;
-    auto args = fip;
-    fip += nargs;
-    auto ndef = *fip++;
-    auto defs = fip;
-    auto scopes = defs + ndef;
-    auto borrowed = scopes + ndef * 3;
-    auto dump = [&](Value *locals, int slot, int &j, int &jl, bool visible, bool borrow) {
-        vm.DumpVar(locals, slot, j, jl, [&](VM &, string_view_nt name, const TypeInfo &type,
-                                           Value *x) {
-            if (visible) visit(name.sv, type, x, borrow, newer_slots.count(x) != 0,
-                               vm.vma.meta->specidents[slot].global != 0);
-        });
-    };
-    // Parameters are always set.
-    int jl = 0;
-    for (int j = 0; j < nargs;) dump(frame.locals, args[j], j, jl, true, borrowed[j]);
-    // This slot can still hold a value from an earlier activation of the scope.
-    auto loc = DebugLine(vm, index);
-    for (int j = 0, jd = 0; j < ndef;) {
-        auto scope = scopes + j * 3;
-        bool visible = scope[1] >= 0 && scope[0] == loc.fileidx && scope[1] < loc.line &&
-                       loc.line <= scope[2];
-        dump(jl ? frame.locals + jl : frame.locals, defs[j], j, jd, visible, borrowed[nargs + j]);
-    }
 }
 
 static void DebugPrintValue(VM &vm, string &out, const TypeInfo &type, const void *slots,
@@ -807,20 +758,16 @@ static void DebugPrintValue(VM &vm, string &out, const TypeInfo &type, const voi
 }
 
 static string DebugLocals(VM &vm, size_t index) {
-    string output, error;
-    DebugVisibleVars(vm, index, [&](string_view name, const TypeInfo &type, Value *x,
-                                    bool borrowed, bool shadowed, bool) {
-        if (!error.empty()) return;
-        if (shadowed && !borrowed) {
-            error = cat("debug error: local ", name, " is shadowed in a newer frame");
-            return;
-        }
+    string output;
+    auto refused = vm.DebugFrameLocals(index, [&](VM &, string_view_nt name, const TypeInfo &type,
+                                                  Value *x) {
         append(output, name, " = ");
-        if (borrowed) output += "<borrowed>";
+        if (!x) output += "<borrowed>";
         else DebugPrintValue(vm, output, type, x, { 1, 20, true, -1 });
         output += '\n';
     });
-    return error.empty() ? output : error;
+    if (refused) return cat("debug error: local ", *refused, " is shadowed in a newer frame");
+    return output;
 }
 
 static string_view DebugIdentifier(string_view &path) {
@@ -902,7 +849,7 @@ static string DebugResolvePathStart(VM &vm, size_t index, string_view &path, Deb
     auto &info = session.programs[session.active].info;
     const HotReloadInfo::DebugNames *function = nullptr, *scope = nullptr;
     if (!vm.fun_id_stack.empty()) {
-        auto sf = *DebugFrame(vm, index).funstartinfo;
+        auto sf = *vm.DebugFrame(index).funstartinfo;
         if (sf >= 0 && (size_t)sf < info.debug_function_names.size()) {
             auto fn_names = info.debug_function_names[sf];
             if (fn_names >= 0) function = &info.debug_names[fn_names];
@@ -975,7 +922,7 @@ static string DebugResolvePathStart(VM &vm, size_t index, string_view &path, Deb
         if (local) {
             string_view local_error;
             auto local_name = kind == Kind::Local ? string_view(declaration->first) : name;
-            DebugVisibleVars(vm, index, [&](string_view spelling, const TypeInfo &type, Value *x,
+            vm.DebugVisibleVars(index, [&](string_view spelling, const TypeInfo &type, Value *x,
                                             bool borrowed, bool shadowed, bool global) {
                 if (global || spelling != local_name) return;
                 if (borrowed) local_error = "borrowed local";

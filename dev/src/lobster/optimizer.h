@@ -41,7 +41,7 @@ struct Optimizer {
     Optimizer(SymbolTable &_st, TypeChecker &_tc, const CompileOptions &opts)
         : st(_st), tc(_tc), node_counts(st.subfunctiontable.size()),
           freevar_reads(st.specidents.size()),
-          keep_frames(opts.hot_reload && opts.runtime_checks >= RUNTIME_DEBUGGER) {
+          keep_frames(tc.parser.debug_scopes) {
         // Keep the existing order, including untypechecked specializations before live ones.
         // Inlining unlinks specializations (and can erase an overload), but the symbol table
         // owns the SubFunctions until compilation ends, so this worklist stays valid.

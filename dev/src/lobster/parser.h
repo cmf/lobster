@@ -637,6 +637,7 @@ struct Parser {
             case T_STATIC_FRAME: {
                 auto decl = TName(lex.token);
                 bool frame = lex.token == T_STATIC_FRAME;
+                Line static_line { lex.token_line, lex.fileidx };
                 lex.Next();
                 if (isprivate) Error("static declaration is always private");
                 auto idname = ExpectId();
@@ -665,7 +666,10 @@ struct Parser {
                 auto def = new Define(lex, init);
                 def->tsids.push_back({ id->cursid, type });
                 // Add to toplevel scope in progress! Should end up before our parent.
-                st.toplevel->parent->overloads[0]->gbody->Add(def);
+                auto top = st.toplevel->parent->overloads[0]->gbody;
+                top->Add(def);
+                // The initializer's own line, not that of the top level statement in progress.
+                if (debug_scopes) top->debug_statement_lines.resize(top->Arity(), static_line);
                 if (frame) {
                     // Create int var to store frame count.
                     // FIXME: this var is user accessible.. though that's a benign bug :)
@@ -679,7 +683,10 @@ struct Parser {
                     auto cdef = new Define(lex, new IntConstant(lex, 0));
                     cdef->tsids.push_back({ cid->cursid, { type_int } });
                     // Add to toplevel scope too.
-                    st.toplevel->parent->overloads[0]->gbody->Add(cdef);
+                    top->Add(cdef);
+                    if (debug_scopes) {
+                        top->debug_statement_lines.resize(top->Arity(), static_line);
+                    }
                 }
                 auto statik = new Static(lex, init->Clone(true));
                 statik->sid = id->cursid;

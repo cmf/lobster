@@ -1,4 +1,5 @@
 #include "lobster/stdafx.h"
+#include "lobster/debugger.h"
 
 #if VM_JIT_MODE && !defined(_WIN32)
 
@@ -11,7 +12,6 @@
     #include <libproc.h>
 #endif
 
-#include "lobster/debugger.h"
 #include "lobster/hotreload.h"
 #include "lobster/tonative.h"
 
@@ -834,6 +834,19 @@ static string_view DebugPathNamespace(string_view path, const HotReloadInfo &inf
     return {};
 }
 
+optional<bool> DebugGlobalReadable(const VM &vm, int slot) {
+    if (!vm.vma.debug_session || !vm.hot_reload_session) return std::nullopt;
+    const auto &session = *vm.hot_reload_session;
+    const auto &info = session.programs[session.active].info;
+    if (info.debug_root < 0) return std::nullopt;
+    for (int i = 0; i < vm.hot_reload_resume; i++) {
+        for (const auto &var : info.statements[i].variables) {
+            if (var.slot == slot && !var.predeclaration && var.width > 0) return true;
+        }
+    }
+    return false;
+}
+
 struct DebugSlot {
     void *slots = nullptr;
     const TypeInfo *type = nullptr;  // The declared type of this path, not the backing type.
@@ -945,10 +958,11 @@ static string DebugResolvePathStart(VM &vm, size_t index, string_view &path, Deb
         path = full_path.substr(token.size());
     }
 
-    // Only completed definitions of the declaration the parser selected own live global slots.
-    for (int i = 0; i < vm.hot_reload_resume; i++) {
-        for (auto &var : info.statements[i].variables) {
-            if (!var.predeclaration && var.debug_ident == binding->second) {
+    // Find the slot of the definition selected by the parser, not the predeclaration.
+    for (const auto &statement : info.statements) {
+        for (const auto &var : statement.variables) {
+            if (!var.predeclaration && var.debug_ident == binding->second &&
+                DebugGlobalReadable(vm, var.slot).value_or(false)) {
                 slot = { vm.fvars_ptr + var.slot, &vm.GetVarTypeInfo(var.slot), {} };
                 return {};
             }
@@ -1494,6 +1508,16 @@ pair<string, iint> RunHotReload(NativeRegistry &nfr, string fn, const string &ma
     }
     vm.vma.constant_strings = current;
     return vm.evalret;
+}
+
+}  // namespace lobster
+
+#else
+
+namespace lobster {
+
+optional<bool> DebugGlobalReadable(const VM &, int) {
+    return std::nullopt;
 }
 
 }  // namespace lobster

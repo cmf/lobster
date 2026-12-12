@@ -17,6 +17,9 @@ DebugAction DebugStop(VM &vm, string_view reason, DebugStopKind kind);
 // A window calls this once per frame. No action means the stop is still pending.
 optional<DebugAction> DebugPoll(VM &vm, DebugStopKind kind);
 
+// Query the first slot of a global. No result means there are no debugger records.
+optional<bool> DebugGlobalReadable(const VM &vm, int slot);
+
 // The POSIX JIT hot reload session owns the text channel and statement stops.
 void DebugLineHook(VM *vm, int site);
 DebugAction DebugSessionStop(VM &vm, string_view reason, DebugStopKind kind,

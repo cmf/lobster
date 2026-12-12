@@ -19,6 +19,8 @@
 #include "lobster/debugger.h"
 #include "lobster/lobsterreader.h"
 
+#include <cerrno>
+
 #ifdef _WIN32
     #include <process.h>
 #else
@@ -743,8 +745,11 @@ void VM::DumpStackTrace(string &sd, bool python_ordering, bool safe_locals) {
 
 // See also imbind.cpp:DumpStackTrace and VM::DumpStackTrace()
 void VM::DumpStackTraceMemory(const string &err) {
+    auto dump_level = RuntimeErrorDump(vma.runtime_checks);
     // A dump-level error still needs a report if the code has no frame table.
-    if (fun_id_stack.empty() && !RuntimeErrorDump(vma.runtime_checks)) return;
+    if (fun_id_stack.empty() && !dump_level) return;
+    auto safe_locals = dump_level || vma.debug_session ||
+                       vma.meta->code_version == LOBSTER_CODE_FORMAT_VERSION_DUMP_SCOPES;
     // We're going to be dumping as much as possible of the memory of the program along with
     // the stack trace. To this end we're using the FlexBuffers dumper which already can deal with
     // cycles etc, so it will output max 1 copy of each data structure.
@@ -781,7 +786,7 @@ void VM::DumpStackTraceMemory(const string &err) {
         auto [name, fip] = DumpStackFrameStart(funstackelem.funstartinfo, cur_fileidx, cur_line);
         fbc.builder.String(name);
         auto mstart = fbc.builder.StartMap();
-        if (RuntimeErrorDump(vma.runtime_checks)) DebugFrameLocals(index, dumper);
+        if (safe_locals) DebugFrameLocals(index, dumper);
         else DumpStackFrame(fip, funstackelem.locals, dumper);
         index++;
         fbc.builder.EndMap(mstart);
@@ -791,18 +796,27 @@ void VM::DumpStackTraceMemory(const string &err) {
     }
     fbc.builder.EndVector(vstart, false, false);
     fbc.builder.Finish();
-    // The process id and a count keep errors in the same second (workers, several runs)
-    // from replacing each other's dump.
+    auto stem = cat("crash_stack_trace_memory_dump_", GetDateTime());
+    auto contents =
+        string_view((char *)fbc.builder.GetBuffer().data(), fbc.builder.GetBuffer().size());
+    if (!dump_level) {
+        // A manual dump outside the dump levels keeps the original name and write folders.
+        auto fn = stem + ".flex";
+        if (WriteFile(fn, true, contents, false)) {
+            LOG_PROGRAM(fn + " written succesfully");
+        } else {
+            LOG_ERROR(fn + " failed to write!")
+        }
+        return;
+    }
     static std::atomic<int> dump_count = 0;
     #ifdef _WIN32
         auto pid = _getpid();
     #else
         auto pid = (int)getpid();
     #endif
-    auto fn = cat("crash_stack_trace_memory_dump_", GetDateTime(), "_", pid, "_", dump_count++,
-                  ".flex");
-    auto contents =
-        string_view((char *)fbc.builder.GetBuffer().data(), fbc.builder.GetBuffer().size());
+    auto next_name = [&]() { return cat(stem, "_", pid, "_", dump_count++, ".flex"); };
+    auto fn = next_name();
     // The program's folder, else the working folder, else the temp folder.
     std::error_code ec;
     vector<std::filesystem::path> dirs;
@@ -812,13 +826,25 @@ void VM::DumpStackTraceMemory(const string &err) {
     string tried;
     for (auto &dir : dirs) {
         if (dir.empty()) continue;
-        auto path = (dir / fn).string();
-        if (tried.find(path) != string::npos) continue;
-        if (WriteFile(path, true, contents, true)) {
-            LOG_PROGRAM(path + " written succesfully");
-            return;
+        for (;;) {
+            auto path = (dir / fn).string();
+            if (tried.find(path) != string::npos) break;
+            // execv keeps the PID but resets the counter. Never truncate an older dump.
+            auto file = fopen(SanitizePath(path).c_str(), "wbx");
+            if (!file && errno == EEXIST) {
+                fn = next_name();
+                continue;
+            }
+            if (file) {
+                auto written = fwrite(contents.data(), contents.size(), 1, file);
+                if (fclose(file) == 0 && written == 1) {
+                    LOG_PROGRAM(path + " written succesfully");
+                    return;
+                }
+            }
+            append(tried, "\n    ", path);
+            break;
         }
-        append(tried, "\n    ", path);
     }
     LOG_ERROR(fn + " failed to write! tried:" + tried)
 

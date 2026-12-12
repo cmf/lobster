@@ -1,9 +1,10 @@
-"""Test engine-off dumps. Optionally test --cpp binaries of cases/dump_safety.lobster."""
+"""Test error dumps, native dumps, and (with an engine binary) manual dumps."""
 
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,11 @@ def run(command, cwd, status):
 def read_dump(directory, output):
     dumps = list(directory.glob("crash_stack_trace_memory_dump_*.flex"))
     assert len(dumps) == 1, (dumps, output)
-    return json.loads(run([args.lobster, reader, "--", dumps[0].name], directory, 0))
+    return decode_dump(dumps[0])
+
+
+def decode_dump(path):
+    return json.loads(run([args.lobster, reader, "--", path.name], path.parent, 0))
 
 
 def test_error(command, directory, level, use_records=True):
@@ -66,7 +71,11 @@ LINE_CASES = {
     "dump_function_value": (["main.lobster:3", "main.lobster:6"], "later"),
     "dump_split": (["std.lobster:183", "main.lobster:2"], None),
     "dump_static": (["main.lobster:2"], None),
+    "dump_implicit_loop": (["main.lobster:4", "main.lobster:9"], "n"),
+    "dump_explicit_loop": (["main.lobster:4", "main.lobster:9"], "n"),
+    "dump_cond_static": (["main.lobster:1"], "cond"),
 }
+LOOP_LOCALS = {"dump_implicit_loop": {"seed": 3}, "dump_explicit_loop": {"seed": 3, "i": 1}}
 
 
 def test_lines(case, command, fixture):
@@ -78,6 +87,25 @@ def test_lines(case, command, fixture):
     if forbidden:
         assert all(forbidden not in locals_ for _, locals_ in dump[1:]), dump
         assert f"        {forbidden} = " not in output, output
+    if fixture in LOOP_LOCALS:
+        assert dump[1][1] == LOOP_LOCALS[fixture], dump
+        for name, value in LOOP_LOCALS[fixture].items():
+            assert f"        {name} = {value}\n" in output, output
+
+
+def test_loop_session(case, fixture):
+    command = [args.lobster, "--hot-reload", "--runtime-debugger-dump", "main.lobster"]
+    with subprocess.Popen(command, cwd=case, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True) as process:
+        output = process.communicate(":bt\n:locals\n:p n\n:set n = 77\n:quit\n", timeout=10)[0]
+    assert process.returncode == 1, output
+    assert "#0 run main.lobster:4\n" in output, output
+    assert "\nn = " not in output, output
+    assert output.count("debug error: local n is not available here") == 2, output
+    for name, value in LOOP_LOCALS[fixture].items():
+        assert f"\n{name} = {value}\n" in output, output
+    dump = read_dump(case, output)
+    assert dump[1] == ["int.run[main.lobster:4]", LOOP_LOCALS[fixture]], dump
 
 
 def test_inline(case, forbidden, call_line, level, backend):
@@ -91,11 +119,11 @@ def test_inline(case, forbidden, call_line, level, backend):
     assert caller[0].endswith(f"[main.lobster:{call_line}]"), dump
 
 
-def wait_log(process, log, marker):
+def wait_log(process, log, marker, start=0):
     deadline = time.monotonic() + 10
     while True:
         output = log.read_text()
-        if marker in output:
+        if marker in output[start:]:
             return output
         assert process.poll() is None and time.monotonic() < deadline, output
         time.sleep(0.01)
@@ -136,13 +164,58 @@ def test_session(case, function, indexes, action):
             assert "        " not in frame.split("in function ", 1)[0], output
 
 
+def test_restart(case, action):
+    source = case / "main.lobster"
+    source.write_text("def fail(n:int):\n    assert n > 100\nfail(11)\n")
+    log = case / "session.log"
+    stop = "debug: stopped at main.lobster:2 in fail (error: assertion failed: n > 100)\n(debug)\n"
+    # Start early in a second so both errors can use the same timestamp. Retry only if
+    # scheduling delays cross a second boundary, which would not exercise the collision.
+    for attempt in range(3):
+        while time.time() % 1 > 0.15:
+            time.sleep(0.01)
+        with log.open("w") as output_file, subprocess.Popen(
+            [args.lobster, "--hot-reload", "--runtime-debugger-dump", "main.lobster"],
+            cwd=case, stdin=subprocess.PIPE, stdout=output_file, stderr=subprocess.STDOUT,
+            text=True,
+        ) as process:
+            try:
+                before = wait_log(process, log, stop)
+                first, = case.glob("crash_stack_trace_memory_dump_*.flex")
+                original = first.read_bytes()
+                source.write_text(source.read_text().replace("fail(11)", "fail(22)"))
+                process.stdin.write(action + "\n")
+                process.stdin.flush()
+                wait_log(process, log, stop, len(before))
+                process.stdin.write(":quit\n")
+                process.stdin.flush()
+                assert process.wait(timeout=10) == 1, log.read_text()
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        output = log.read_text()
+        assert output.count(f"hot reload: pid {process.pid}\n") == 2, output
+        timestamps = re.findall(r"crash_stack_trace_memory_dump_([\d-]+)_\d+_\d+\.flex "
+                                r"written succesfully", output)
+        assert len(timestamps) == 2, output
+        dumps = list(case.glob("crash_stack_trace_memory_dump_*.flex"))
+        if timestamps[0] == timestamps[1]:
+            assert len(dumps) == 2 and first.read_bytes() == original, output
+            assert sorted(decode_dump(path)[1][1]["n"] for path in dumps) == [11, 22], output
+            return
+        for path in dumps:
+            path.unlink()
+        source.write_text(source.read_text().replace("fail(22)", "fail(11)"))
+    raise AssertionError(f"Could not exercise same-second {action!r}: {output}")
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("lobster", type=lambda p: Path(p).resolve())
 parser.add_argument("--native", action="append", nargs=2, default=[], metavar=("LEVEL", "EXE"))
 parser.add_argument("--native-lines", action="append", nargs=2, default=[],
                     metavar=("FIXTURE", "EXE"), help="a --runtime-debug-dump build of a line case")
 parser.add_argument("--case", choices=("safety", "inline", "shadow", "worker", "pak", "lines",
-                                       "names", "folder"))
+                                       "names", "folder", "manual-name", "manual-records"))
 args = parser.parse_args()
 fixtures = Path(__file__).with_name("cases")
 
@@ -230,6 +303,8 @@ with tempfile.TemporaryDirectory(prefix="lobster-dump-") as tmp:
                     case = new_case(f"{fixture}-{level}-{'mir' if backend else 'tcc'}", fixture)
                     test_lines(case, [args.lobster, *backend, f"--runtime-{level}", "main.lobster"],
                                fixture)
+            if sys.platform != "win32" and fixture in LOOP_LOCALS:
+                test_loop_session(new_case(f"{fixture}-session", fixture), fixture)
             if sys.platform != "win32" and fixture in ("dump_loop", "dump_static"):
                 # A debugger session shows the same line.
                 case = new_case(f"{fixture}-session", fixture)
@@ -257,6 +332,8 @@ with tempfile.TemporaryDirectory(prefix="lobster-dump-") as tmp:
         assert [p.wait(timeout=10) for p in processes] == [1, 1]
         assert len(list(case.glob("crash_stack_trace_memory_dump_*.flex"))) == 2
         if sys.platform != "win32":
+            test_restart(new_case("names-restart"), ":restart")
+            test_restart(new_case("names-reload"), ":reload\n:c")
             # A worker error while the main thread is stopped.
             case = new_case("names-stopped", "dump_while_stopped")
             log = case / "session.log"
@@ -327,5 +404,41 @@ with tempfile.TemporaryDirectory(prefix="lobster-dump-") as tmp:
                     command = [folder / Path(exe).name]
                     folders = (folder, cwd, temp)
                     assert folder_case("exe", [folder], command, cwd, folders) == cwd
+
+    if args.case == "manual-name":
+        for level in ("default", "stack-traces"):
+            case = new_case(f"manual-{level}", "dump_manual")
+            flags = [] if level == "default" else ["--runtime-stack-traces"]
+            output = run([args.lobster, *flags, "main.lobster"], case, 0)
+            assert output.endswith("manual\n8\n"), output
+            if not flags:
+                assert not list(case.glob("*.flex")) and output == "manual\n8\n", output
+            else:
+                dump, = case.glob("*.flex")
+                assert re.fullmatch(r"crash_stack_trace_memory_dump_[\d-]+\.flex", dump.name), output
+                assert output.startswith(f"{dump.name} written succesfully\n"), output
+        if sys.platform != "win32":
+            cwd = root / "manual-cwd"
+            cwd.mkdir()
+            case = new_case("manual-readonly", "dump_manual")
+            case.chmod(0o555)
+            try:
+                output = run([args.lobster, "--runtime-stack-traces", case / "main.lobster"], cwd, 0)
+            finally:
+                case.chmod(0o755)
+            assert not list(cwd.glob("*.flex")) and not list(case.glob("*.flex")), output
+            assert re.fullmatch(r"crash_stack_trace_memory_dump_[\d-]+\.flex failed to write!\n"
+                                r"manual\n8\n", output), output
+
+    if args.case == "manual-records":
+        for level, flags in [(level, [f"--runtime-{level}"]) for level in levels] + [
+                ("debugger-session", ["--hot-reload", "--runtime-debugger"])]:
+            case = new_case(f"manual-{level}", "dump_manual")
+            output = run([args.lobster, *flags, "main.lobster"], case, 0)
+            if level in levels:
+                assert str(case) in output, output
+            dump = read_dump(case, output)
+            assert dump[0] == "called from write_debug_dump()", dump
+            assert dump[1] == ["string.run[main.lobster:2]", {"name": "<borrowed>"}], dump
 
 print("PASS: dump and debugger error checks")

@@ -1915,6 +1915,38 @@ run(
         s.exit("4\n0\n1\n2\n3\n")
 
 
+def line_loop_vars(binary):
+    template = '''def run(seed:int):
+    breakpoint()
+    for([0, 1]){args}:
+        var n = seed + 5
+        print n
+        n += 10
+        print {elem}
+        print {index}
+        seed++
+run(2)
+'''
+    for args, elem, index in ((" i, j", "i", "j"), ("", "_", "_index")):
+        source = template.format(args=args, elem=elem, index=index)
+        with Session(binary, source) as s:
+            s.stopped("2 in run")
+            s.reply(":break main.lobster:5 if n",
+                    line_break_description(1, 5, "        print n", "n"))
+            s.reply(":c")
+            s.stopped("5 in run", "breakpoint 1")
+            s.reply(":bt", "#0 run main.lobster:5\n#1 __top_level_expression main.lobster:10\n")
+            loop_vars = "i = 0\nj = 0\n" if args else ""
+            s.reply(":locals", "seed = 2\n" + loop_vars + "n = 7\n")
+            s.reply(":set n = 78")
+            s.reply(":p n", "78\n")
+            s.reply(":step")
+            s.stopped("6 in run", "step")
+            s.reply(":clear all")
+            s.reply(":c")
+            s.exit("78\n0\n0\n8\n1\n1\n")
+
+
 def line_condition_structs(binary):
     with Session(binary, '''struct Pair:
     gate:int

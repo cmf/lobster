@@ -158,6 +158,8 @@ engine_debugger_test() (
             else
                 [ ! -e "$1" ]
             fi ;;
+        engine-manual-name|engine-manual-records)
+            python3 -I "$testdir/dump.py" "$bin" --case "${1#engine-}" ;;
         engine-worker-always|engine-worker-true)
             case "$1" in
                 engine-worker-always) call='breakpoint()' ;;
@@ -851,8 +853,9 @@ debugger_test() (
     python3 -I "$testdir/debugger.py" "$bin" "${1#dbg-}" && clean out out.err
 )
 
-terminal_tests= debugger_tests=
+terminal_tests= debugger_tests= engine_manual_tests=
 if command -v python3 >/dev/null 2>&1; then
+    engine_manual_tests='engine-manual-name engine-manual-records'
     terminal_tests='tty-runtime tty-compile tty-restart tty-key tty-signal tty-foreground
                     tty-debug-foreground tty-debug-background'
     debugger_tests='dbg-stack dbg-captured dbg-reload dbg-restart dbg-error-continue
@@ -876,7 +879,7 @@ if command -v python3 >/dev/null 2>&1; then
                     dbg-line-return-if dbg-line-multiline dbg-line-condition-structs
                     dbg-line-reload-next dbg-line-reload-finish
                     dbg-line-evaluation-next dbg-line-evaluation-finish dbg-line-restart-step
-                    dbg-line-no-breaks'
+                    dbg-line-loop-vars dbg-line-no-breaks'
 else
     echo 'SKIP: terminal and debugger tests (python3 not available)'
 fi
@@ -884,7 +887,8 @@ fi
 # The regular driver expects an engine-off binary. --engine also tests the debugger's text
 # fallback when the engine is present but has no main window.
 if [ "${2:-}" = --engine ]; then
-    tests="engine-no-dump engine-dump engine-worker-always engine-worker-true $debugger_tests"
+    tests="engine-no-dump engine-dump engine-worker-always engine-worker-true
+           $engine_manual_tests $debugger_tests"
 else
     tests="state builtin $(seq 1 123) $terminal_tests debug-always debug-true debug-false
            debug-error debug-frame debug-frame-error $debugger_tests"

@@ -38,6 +38,7 @@ struct Parser {
     int serializable_id_last = -1;
     // In a debugger session, preserve source names before any lowering or optimization.
     bool debug_scopes = false;
+    optional<Line> statement_line;
     vector<HotReloadInfo::DebugNames> debug_names;
     map<const SubFunction *, int> debug_function_names;
     vector<int> debug_statement_names;
@@ -318,6 +319,18 @@ struct Parser {
         root = new Call(lex, sf);
     }
 
+    // Record the line as each statement is added. A nested parse can add a static to
+    // the top-level block before the enclosing statement finishes.
+    void AddStatement(Block *block, Node *node, Line line) {
+        block->Add(node);
+        if (debug_scopes) block->debug_statement_lines.push_back(line);
+    }
+
+    void AddStatement(Block *block, Node *node) {
+        assert(statement_line);
+        AddStatement(block, node, *statement_line);
+    }
+
     void ParseStatements(Block *block, TType terminator) {
         for (;;) {
             auto errors_before = lex.num_errors;
@@ -335,12 +348,12 @@ struct Parser {
         if (!block->Arity()) {
             // Typically can't happen, but statements like "attribute" don't generate a node.
             Error("block can\'t be empty");
-            block->Add(ErrorExp());
+            AddStatement(block, ErrorExp(), lex);
         }
         auto b = block->children.back();
         if (Is<EnumRef>(b) || Is<GUDTRef>(b) || Is<UDTRef>(b) || Is<FunRef>(b) || Is<Define>(b)) {
             if (terminator != T_ENDOFFILE) Error("last expression in block can\'t be a definition");
-            block->Add(new IntConstant(lex, 0));
+            AddStatement(block, new IntConstant(lex, 0), lex);
         }
         CleanupStatements(block);
     }
@@ -408,13 +421,11 @@ struct Parser {
 
     void ParseTopExp(Block *list, bool isprivate = false) {
         bool track_reload = hot_reload_starts && list == st.toplevel->overload->gbody;
-        Line line { lex.token_line, lex.fileidx };
+        DS<optional<Line>> line(statement_line, Line { lex.token_line, lex.fileidx });
         optional<size_t> start;
         if (track_reload && lex.fileidx == 0 && !AtEndOfFile())
             start = lex.tokenstart - lex.source->data();
         ParseTopExpImpl(list, isprivate);
-        // The recursive parse of an import already recorded its first statement.
-        if (debug_scopes) list->debug_statement_lines.resize(list->Arity(), line);
         if (!track_reload) return;
         // An import may already have recorded the first statement in the included file.
         hot_reload_starts->resize(list->children.size(), start);
@@ -498,7 +509,7 @@ struct Parser {
                     // worth looking for. The rest of its line is left to the statement
                     // loop, and a placeholder keeps a block that has nothing else from
                     // being empty.
-                    list->Add(ErrorExp());
+                    AddStatement(list, ErrorExp());
                     break;
                 }
                 if (from) {
@@ -550,7 +561,7 @@ struct Parser {
             case T_FUN: {
                 auto is_constructor = lex.token == T_CONSTRUCTOR;
                 lex.Next();
-                list->Add(ParseNamedFunctionDefinition(is_constructor, isprivate, nullptr));
+                AddStatement(list, ParseNamedFunctionDefinition(is_constructor, isprivate, nullptr));
                 break;
             }
             case T_ENUM:
@@ -604,7 +615,7 @@ struct Parser {
                         }
                     } while (IsNext(T_COMMA));
                 });
-                list->Add(new EnumRef(line, def));
+                AddStatement(list, new EnumRef(line, def));
                 break;
             }
             case T_VAR:
@@ -614,7 +625,7 @@ struct Parser {
                     !Is<DefaultVal>(def->child)) {
                     def->tsids[0].sid->id->toplevel_initializer = def->child;
                 }
-                list->Add(def);
+                AddStatement(list, def);
                 break;
             }
             case T_PREFERFREE: {
@@ -629,7 +640,7 @@ struct Parser {
                 } else if (lex.token != T_VAR && lex.token != T_CONST) {
                     Error("nonlocal must be followed by var, let or from");
                 } else {
-                    list->Add(ParseDefine(isprivate, false, true));
+                    AddStatement(list, ParseDefine(isprivate, false, true));
                 }
                 break;
             }
@@ -667,9 +678,8 @@ struct Parser {
                 def->tsids.push_back({ id->cursid, type });
                 // Add to toplevel scope in progress! Should end up before our parent.
                 auto top = st.toplevel->parent->overloads[0]->gbody;
-                top->Add(def);
                 // The initializer's own line, not that of the top level statement in progress.
-                if (debug_scopes) top->debug_statement_lines.resize(top->Arity(), static_line);
+                AddStatement(top, def, static_line);
                 if (frame) {
                     // Create int var to store frame count.
                     // FIXME: this var is user accessible.. though that's a benign bug :)
@@ -683,16 +693,13 @@ struct Parser {
                     auto cdef = new Define(lex, new IntConstant(lex, 0));
                     cdef->tsids.push_back({ cid->cursid, { type_int } });
                     // Add to toplevel scope too.
-                    top->Add(cdef);
-                    if (debug_scopes) {
-                        top->debug_statement_lines.resize(top->Arity(), static_line);
-                    }
+                    AddStatement(top, cdef, static_line);
                 }
                 auto statik = new Static(lex, init->Clone(true));
                 statik->sid = id->cursid;
                 statik->giventype = type;
                 statik->frame = frame;
-                list->Add(statik);
+                AddStatement(list, statik);
                 break;
             }
             case T_MEMBER:
@@ -747,7 +754,7 @@ struct Parser {
                     // New fields have been added possibly non-inline, run this again to be sure.
                     st.ResolveFields(*udt, lex);
                 }
-                list->Add(member);
+                AddStatement(list, member);
                 break;
             }
             case T_ATTRIBUTE: {
@@ -757,20 +764,20 @@ struct Parser {
             }
             case T_GUARD: {
                 lex.Next();
-                list->Add(ParseGuard(lex, list));
+                AddStatement(list, ParseGuard(lex, list));
                 break;
             }
             // These two also exist at factor level (where a declaration inside them is not allowed)
             case T_IF: {
                 lex.Next();
-                list->Add(ParseIf(lex, list, true));
+                AddStatement(list, ParseIf(lex, list, true));
                 break;
             }
             case T_ASSERT: {
                 lex.Next();
                 Line line = lex;
                 auto cond = ParseExpCond(list);
-                list->Add(new Assert(line, cond));
+                AddStatement(list, new Assert(line, cond));
                 break;
             }
             default: {
@@ -967,7 +974,7 @@ struct Parser {
             if (gsup->predeclaration) Error("must specialize fully defined type");
             if (is_abstract) Error("specialization cannot be abstract");
             st.ResolveFields(*udt, lex);
-            parent_list->Add(new UDTRef(line, udt));
+            AddStatement(parent_list, new UDTRef(line, udt));
             return;
         }
         bool was_predeclaration;
@@ -1062,13 +1069,16 @@ struct Parser {
                             }
                         }
                     } else {
+                        Line method_line { lex.token_line, lex.fileidx };
                         bool member_private = IsNext(T_PRIVATE);
                         if (IsNext(T_CONSTRUCTOR)) {
                             Error("constructors must be declared outside the type since they don't"
                                   " have access to the instance");
                         } else if (IsNext(T_FUN)) {
                             fieldsdone = true;
-                            parent_list->Add(ParseNamedFunctionDefinition(false, member_private, gudt));
+                            AddStatement(parent_list,
+                                         ParseNamedFunctionDefinition(false, member_private, gudt),
+                                         method_line);
                         } else {
                             if (fieldsdone) Error("fields must be declared before methods");
                             ParseField(gudt, member_private, false);
@@ -1137,9 +1147,9 @@ struct Parser {
             // none to bind for it.
             assert(!gudt->IsGeneric());
             st.ResolveFields(*udt, lex);
-            parent_list->Add(new UDTRef(line, udt));
+            AddStatement(parent_list, new UDTRef(line, udt), line);
         }
-        parent_list->Add(new GUDTRef(line, gudt, gudt->predeclaration));
+        AddStatement(parent_list, new GUDTRef(line, gudt, gudt->predeclaration), line);
     }
 
     // Declares the non-generic type `sname` (possibly pre-declared) with its single
@@ -1259,9 +1269,8 @@ struct Parser {
         if (IsNext(T_INDENT)) {
             ParseStatements(block, T_DEDENT);
         } else {
-            Line line { lex.token_line, lex.fileidx };
+            DS<optional<Line>> line(statement_line, Line { lex.token_line, lex.fileidx });
             ParseExpStat(block, allow_multi_assign);
-            if (debug_scopes) block->debug_statement_lines.resize(block->Arity(), line);
             CleanupStatements(block);
         }
         block_stack.pop_back();
@@ -1681,10 +1690,10 @@ struct Parser {
                 if (IsNext(T_LEFTPAREN)) {
                     iter = ParseExp(false);
                     ExpectClosing(T_RIGHTPAREN);
-                    list->Add(new For(line, iter, ParseBlock(0, true, allow_multi_assign)));
+                    AddStatement(list, new For(line, iter, ParseBlock(0, true, allow_multi_assign)));
                 } else {
                     iter = ParseExp(true);
-                    list->Add(new For(line, iter, ParseBlock(0, false, allow_multi_assign)));
+                    AddStatement(list, new For(line, iter, ParseBlock(0, false, allow_multi_assign)));
                 }
                 break;
             }
@@ -1696,7 +1705,7 @@ struct Parser {
                 // Made out of two blocks, an outer which can hold all these defines, and a body.
                 auto cond = ParseExp(true);
                 auto w = new While(line, cond, ParseBlock(-1, false, allow_multi_assign));
-                list->Add(w);
+                AddStatement(list, w);
                 break;
             }
             case T_RETURN: {
@@ -1728,17 +1737,17 @@ struct Parser {
                     if (namedfunctionstack.size())
                         sf = namedfunctionstack.back()->overloads.back()->sf;
                 }
-                list->Add(new Return(lex, rv, sf, false));
+                AddStatement(list, new Return(lex, rv, sf, false));
                 break;
             }
             case T_BREAK: {
                 lex.Next();
-                list->Add(new Break(lex));
+                AddStatement(list, new Break(lex));
                 break;
             }
             case T_CONTINUE: {
                 lex.Next();
-                list->Add(new Continue(lex));
+                AddStatement(list, new Continue(lex));
                 break;
             }
             default: {
@@ -1760,10 +1769,10 @@ struct Parser {
                     }
                     Expect(T_ASSIGN);
                     al->children.push_back(ParseMultiRet(ParseOpExp()));
-                    list->Add(al);
+                    AddStatement(list, al);
                     break;
                 }
-                list->Add(e);
+                AddStatement(list, e);
                 break;
             }
         }
@@ -1777,7 +1786,7 @@ struct Parser {
             Node *andexp = nullptr;
             for (;;) {
                 auto def = ParseDefine(false, true, false);
-                list->Add(def);
+                AddStatement(list, def);
                 // TODO: this reads the variable after it has been set. Unless codegen recognizes
                 // this case, it is slower than simply having the define leave a value on the stack.
                 auto idexp = new IdentRef(lex, def->tsids[0].sid);
@@ -2293,8 +2302,8 @@ struct Parser {
         if (IsNext(T_ELIF)) {
             // FIXME: we can't support a definition inside condition here because it would put it
             // before the entire nested if!
-            auto elsep = (new Block(lex))->Add(ParseIf(lex, nullptr, allow_multi_assign));
-            if (debug_scopes) elsep->debug_statement_lines.push_back(else_line);
+            auto elsep = new Block(lex);
+            AddStatement(elsep, ParseIf(lex, nullptr, allow_multi_assign), else_line);
             return new IfElse(line, cond, thenp, elsep);
         } else if (IsNext(T_ELSE)) {
             return new IfElse(line, cond, thenp, ParseBlock(-1, false, allow_multi_assign));
@@ -2320,7 +2329,7 @@ struct Parser {
         }
     }
 
-    void ForLoopVar(int existing, SpecIdent *sid, UnTypeRef type, node_small_vector &list) {
+    void ForLoopVar(int existing, SpecIdent *sid, UnTypeRef type, Block *block) {
         Node *init = nullptr;
         if (existing == 0)
             init = new ForLoopElem(lex);
@@ -2331,7 +2340,12 @@ struct Parser {
         auto def = new Define(lex, init);
         def->decl_constant = sid->id->constant;
         def->tsids.push_back({ sid, type, sid->withtype });
-        list.insert(existing, def);
+        block->children.insert(existing, def);
+        // Implicit variables can be discovered after other statements have been recorded.
+        if (debug_scopes) {
+            auto &lines = block->debug_statement_lines;
+            lines.insert(lines.begin() + existing, def->line);
+        }
     }
 
     // The body of a switch case. With `case T::` (withtype) all fields of the T the switch
@@ -2432,7 +2446,7 @@ struct Parser {
                     }
                 }
                 id->cursid->withtype = withtype;
-                ForLoopVar(for_args, id->cursid, type, block->children);
+                ForLoopVar(for_args, id->cursid, type, block);
                 for_args++;
                 if (!IsNext(T_COMMA)) break;
             }
@@ -2581,7 +2595,7 @@ struct Parser {
                               " with existing arguments");
                     }
                     id->constant = true;
-                    ForLoopVar(bs.implicits, id->cursid, type, bs.block->children);
+                    ForLoopVar(bs.implicits, id->cursid, type, bs.block);
                     bs.implicits++;
                 } else {
                     id = DeclareVariable(idname, false, false);

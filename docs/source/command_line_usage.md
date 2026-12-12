@@ -242,9 +242,10 @@ the stop. Program output stays on stdout.
 | `:restart` | Running or stopped | Restart immediately with fresh program state. |
 
 Use a unique file name or path suffix for `:break`. For a multiline statement, use
-its first line. Conditions use the same truth test as Lobster `if`, in the frame that
-hits the breakpoint. Use a path, not an expression. If the path cannot be read or
-names a struct, the debugger reports the condition error once and skips that breakpoint.
+its first line. A condition uses the Lobster `if` truth test in the frame that hits
+the breakpoint. `:frame N` does not change that frame. Use a path, not an expression.
+If the path cannot be read or names a struct, the debugger reports the condition error
+once and skips that breakpoint.
 
 After `:reload`, resume and let `hot_reload()` return `true`. Only after the old frames
 unwind can the session apply the reload. Breakpoints keep their file and line across
@@ -259,8 +260,9 @@ Use `:quit` to end the session instead. Worker threads do not stop in a text ses
 
 ### Reading and changing values
 
-A path starts at a name in the selected frame or at a global. Follow fields and vector
-indices, for example `app.p.x` or `items[0]`. Paths are not expressions. `:set` does not
+A path starts at a name visible in the frame. A function frame sees globals declared
+before the function in the source, as the code does. Follow fields and vector indices,
+for example `app.p.x` or `items[0]`. Paths are not expressions. `:set` does not
 change strings, references, structs or packed fields. Refusals begin with `debug error:`.
 A line of Lobster code at a stop gets `debug error: not a debugger command`.
 
@@ -297,6 +299,17 @@ reference locals and parameters as `<borrowed>`. These dumps do not catch native
 Look next to the main source file (JIT) or the executable (native). If that folder is not
 writable, the runtime tries the working folder, then the system temp folder. It prints the
 full path of the dump it writes.
+
+To print the dump as JSON, save this as `read_dump.lobster` and run
+`lobster read_dump.lobster -- /full/path/to/dump.flex`:
+
+```lobster
+let data = read_file(command_line_arguments()[0], true)
+assert data
+let json, err = flexbuffers_binary_to_json(data, true, "  ")
+assert not err
+print json
+```
 
 Default directories
 -------------------

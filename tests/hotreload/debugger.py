@@ -49,7 +49,9 @@ class Session:
     def wait(self, condition, description):
         end = time.monotonic() + 5
         while not condition():
-            assert self.process.poll() is None, f"exit before {description}"
+            if self.process.poll() is not None:
+                assert condition(), f"exit before {description}"
+                return
             assert time.monotonic() < end, f"timed out waiting for {description}"
             time.sleep(0.01)
 
@@ -229,7 +231,16 @@ print "all resumed"
 ''') as s:
         s.stopped("1 in __top_level_expression")
         assert not OUT.read_text()
-        s.process.stdin.close()
+
+        def final_prompts():
+            count = ERR.read_text()[s.err_offset:].count(PROMPT)
+            if not s.process.stdin.closed:
+                # Force the process to write its final prompts and exit after the first read.
+                s.process.stdin.close()
+                s.process.wait(timeout=5)
+            return count == 3
+
+        s.wait(final_prompts, "3 final debugger prompts")
         for _ in range(3):
             s.stopped("3 in __top_level_expression")
         s.exit("first resumed\nall resumed\n")

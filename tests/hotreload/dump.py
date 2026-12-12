@@ -32,6 +32,12 @@ def read_dump(directory, output):
     return decode_dump(dumps[0])
 
 
+def written_dump_path(output):
+    match = re.search(r"^(.+\.flex) written succesfully$", output, re.MULTILINE)
+    assert match, output
+    return Path(match[1]).resolve()
+
+
 def decode_dump(path):
     return json.loads(run([args.lobster, reader, "--", path.name], path.parent, 0))
 
@@ -376,13 +382,18 @@ with tempfile.TemporaryDirectory(prefix="lobster-dump-") as tmp:
             dumps = [d for f in folders for d in f.glob("crash_stack_trace_memory_dump_*.flex")]
             if name == "none":
                 assert not dumps and "failed to write! tried:" in output, (dumps, output)
-                assert all(f"\n    {f}{os.sep}crash_stack_trace_memory_dump_" in output
-                           for f in folders), output
+                # The working folder may be printed with symlinks already resolved.
+                tried = re.findall(r"^    (.+[/\\]crash_stack_trace_memory_dump_.*\.flex)$",
+                                   output, re.MULTILINE)
+                assert {Path(path).resolve().parent for path in tried} == {
+                    folder.resolve() for folder in folders
+                }, output
                 return None
             assert len(dumps) == 1, (name, dumps, output)
-            assert f"{dumps[0]} written succesfully" in output, output
+            dump = dumps[0].resolve()
+            assert written_dump_path(output) == dump, output
             dumps[0].unlink()
-            return dumps[0].parent
+            return dump.parent
 
         temp = root / "folder-temp"
         temp.mkdir()
@@ -392,9 +403,9 @@ with tempfile.TemporaryDirectory(prefix="lobster-dump-") as tmp:
             cwd.mkdir()
             command = [args.lobster, "--runtime-debug-dump", str(source / "main.lobster")]
             folders = (source, cwd, temp)
-            assert folder_case("source", [], command, cwd, folders) == source
-            assert folder_case("cwd", [source], command, cwd, folders) == cwd
-            assert folder_case("temp", [source, cwd], command, cwd, folders) == temp
+            assert folder_case("source", [], command, cwd, folders) == source.resolve()
+            assert folder_case("cwd", [source], command, cwd, folders) == cwd.resolve()
+            assert folder_case("temp", [source, cwd], command, cwd, folders) == temp.resolve()
             folder_case("none", [source, cwd, temp], command, cwd, folders)
             for level, exe in args.native:
                 if level == "debug-dump":
@@ -403,7 +414,7 @@ with tempfile.TemporaryDirectory(prefix="lobster-dump-") as tmp:
                     shutil.copy2(exe, folder)
                     command = [folder / Path(exe).name]
                     folders = (folder, cwd, temp)
-                    assert folder_case("exe", [folder], command, cwd, folders) == cwd
+                    assert folder_case("exe", [folder], command, cwd, folders) == cwd.resolve()
 
     if args.case == "manual-name":
         for level in ("default", "stack-traces"):
@@ -436,7 +447,7 @@ with tempfile.TemporaryDirectory(prefix="lobster-dump-") as tmp:
             case = new_case(f"manual-{level}", "dump_manual")
             output = run([args.lobster, *flags, "main.lobster"], case, 0)
             if level in levels:
-                assert str(case) in output, output
+                assert written_dump_path(output).parent == case.resolve(), output
             dump = read_dump(case, output)
             assert dump[0] == "called from write_debug_dump()", dump
             assert dump[1] == ["string.run[main.lobster:2]", {"name": "<borrowed>"}], dump

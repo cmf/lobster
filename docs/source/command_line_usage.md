@@ -63,9 +63,9 @@ Format: `lobster [ OPTIONS ] [ FILE ] [ -- ARGS ]`
     for better runtime errors (stack traces) and profiling. Small effect on speed.
 -   `--runtime-debug` : Same as verbose, but now tones inlining way down to get
     better stack traces. Larger effect on speed.
--   `--runtime-debug-dump`: In addition, creates a memory dump file on error.
--   `--runtime-debugger`: Automatically breaks into the
-    graphical debugger on errors.
+-   `--runtime-debug-dump`: Write a memory dump on a Lobster runtime error.
+-   `--runtime-debugger`: Stop on errors if a debugger is available. With `--hot-reload`, enable the text debugger.
+-   `--runtime-debugger-dump`: Write the dump before the error stop. See “Debugger” below.
 
 -   `--main MAIN` : after compiling FILE, if present, compile this file and
     run it. This is useful when running Lobster from an editor, where you
@@ -201,6 +201,102 @@ the same file, `static` or `static_frame` variables, and worker threads.
 Restart after major type changes or to rebuild data initialized from changed code.
 Each accepted reload keeps the old compiled module in memory because strings can
 still refer to it.
+
+Debugger
+--------
+
+Start a POSIX JIT session with `bin/lobster --hot-reload --runtime-debugger main.lobster`.
+Send one command per line on stdin. The session reads commands while stopped or when
+running code calls `hot_reload()`. Use a pipe or keep the terminal job in the foreground.
+You can also stop from code with `breakpoint()` or `breakpoint(condition)`.
+
+On a stop, stderr shows the source location, function and reason, then `(debug)`:
+
+```
+debug: stopped at main.lobster:9 in leaf (breakpoint())
+(debug)
+```
+
+At a stop, wait for `(debug)` after each command before sending the next one. After
+resuming, wait for the next stop before inspecting state again. `:reload` and `:restart`
+while running use the hot-reload status messages. Keep the pipe open: closing it releases
+the stop. Program output stays on stdout.
+
+| Command | When | Action |
+|---|---|---|
+| `:break FILE:LINE [if PATH]` | Running or stopped | Set a breakpoint on a compiled statement line. Prints its number and source text. |
+| `:breaks` | Running or stopped | List breakpoints and their current source text. |
+| `:clear N` or `:clear all` | Running or stopped | Remove one breakpoint by number, or all breakpoints. |
+| `:pause` | Running | Stop at the next statement after the session reads the command. |
+| `:bt` | Stopped | List frames as `#N function file:line`, newest first. |
+| `:frame N` | Stopped | Select a frame for `:locals`, `:p` and `:set`. Each stop starts at frame `0`. |
+| `:locals` | Stopped | List available locals and parameters in the selected frame. |
+| `:p PATH` | Stopped | Print a value with Lobster's print settings. |
+| `:set PATH = VALUE` | Stopped | Write a matching scalar int, finite float, or enum value (name or number, including bool). |
+| `:c` | Stopped | Resume, or acknowledge an error. |
+| `:step` | Stopped | Run to the next statement, including in a callee. |
+| `:next` | Stopped | Run to the next statement in the current call or a caller. |
+| `:finish` | Stopped | Run to the next statement in a caller. |
+| `:quit` | Stopped | End the program. |
+| `:reload` | Running or stopped | Request a reload. At a stop, it replies `debug: reload requested` without resuming. |
+| `:restart` | Running or stopped | Restart immediately with fresh program state. |
+
+Use a unique file name or path suffix for `:break`. For a multiline statement, use
+its first line. Conditions use the same truth test as Lobster `if`, in the frame that
+hits the breakpoint. Use a path, not an expression. If the path cannot be read or
+names a struct, the debugger reports the condition error once and skips that breakpoint.
+
+After `:reload`, resume and let `hot_reload()` return `true`. Only after the old frames
+unwind can the session apply the reload. Breakpoints keep their file and line across
+reload and restart. Check `:breaks` after edits that move lines. `:next` and `:finish`
+can stop at the first statement after a reload if the old frames unwind first.
+A restart does not keep a pending step.
+
+An error stop gives the reason `error: MESSAGE`. You can inspect the frames but cannot
+step past the error. `:c` acknowledges it: the VM unwinds, reports the error and restarts
+in waiting mode. Send `:reload` after a fix, or queue it before `:c` if it is already saved.
+Use `:quit` to end the session instead. Worker threads do not stop in a text session.
+
+### Reading and changing values
+
+A path starts at a name in the selected frame or at a global. Follow fields and vector
+indices, for example `app.p.x` or `items[0]`. Paths are not expressions. `:set` does not
+change strings, references, structs or packed fields. Refusals begin with `debug error:`.
+A line of Lobster code at a stop gets `debug error: not a debugger command`.
+
+- `:locals` shows `<borrowed>` for borrowed reference locals and parameters. A path that
+  starts there gives `debug error: borrowed local`. Use `:bt` and `:frame N` to select a
+  frame that owns the value. Use `:p` with the owner's name, or read it from its global owner.
+- `not available here` means the name cannot be read at this stop. For example, a local
+  can be out of scope or optimized away. The debugger does not fall back to a same-named
+  global. Select the frame with the live value, or stop where the variable is available.
+- A dotted name can collide with a qualified global or give `path is ambiguous with namespace`.
+  For a global, select a frame without the collision. For an ambiguous field path, print its
+  unambiguous prefix, or use another name or path to the value.
+
+### Window hook for hosts
+
+Register a window with `SetDebuggerWindow` in `dev/src/lobster/debugger.h`. Call `DebugPoll`
+from each window frame and return its action when it has one. If the window cannot open,
+return no action and the session uses the text loop. Use `DebugGlobalReadable` on the first
+slot of a global to check if it is readable. No result means there are no debugger records.
+Without `--hot-reload`, there is no text session; an available window can still handle stops.
+
+### Dumps for tester builds
+
+Use `--runtime-debug-dump` to collect Lobster runtime errors without an interactive stop.
+Use `--runtime-debugger-dump` to also stop if a debugger is available; the dump comes first.
+For a native (`--cpp`) build, pass the level when translating the source, not when running
+the executable. The dump does not need a window or an engine build.
+
+Each error writes a separate `crash_stack_trace_memory_dump_*.flex` file (FlexBuffers).
+It contains the error and, when recorded, the stack frames and their available locals.
+The dump and the error trace at these levels omit out-of-scope locals and show borrowed
+reference locals and parameters as `<borrowed>`. These dumps do not catch native crashes.
+
+Look next to the main source file (JIT) or the executable (native). If that folder is not
+writable, the runtime tries the working folder, then the system temp folder. It prints the
+full path of the dump it writes.
 
 Default directories
 -------------------

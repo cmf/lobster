@@ -162,6 +162,10 @@ error at launch or a runtime error puts the session in waiting mode until a relo
 request can compile and start the program. The debugger, if enabled, opens first on
 a runtime error. The session reads terminal input only in the foreground.
 
+A successful reload prints `hot reload: reloaded` on stderr. If an edit fails to
+compile while the program is running, the session prints `hot reload compile error:`
+and the compiler diagnostic. The old code keeps running.
+
 Other input lines are Lobster code. The session evaluates each line once in the main
 file, just before the running statement. It prints a result, if any, to standard
 output and restores the program's code. Session messages go to standard error.
@@ -208,7 +212,9 @@ Debugger
 Start a POSIX JIT session with `bin/lobster --hot-reload --runtime-debugger main.lobster`.
 Send one command per line on stdin. The session reads commands while stopped or when
 running code calls `hot_reload()`. Use a pipe or keep the terminal job in the foreground.
-You can also stop from code with `breakpoint()` or `breakpoint(condition)`.
+For an SDL3 host such as lobster-sdl3, set `SDL_VIDEODRIVER=dummy` for headless runs
+of games that support that driver. You can also stop from code with `breakpoint()` or
+`breakpoint(condition)`.
 
 On a stop, stderr shows the source location, function and reason, then `(debug)`:
 
@@ -243,8 +249,9 @@ the stop. Program output stays on stdout.
 
 Use a unique file name or path suffix for `:break`. For a multiline statement, use
 its first line. A condition uses the Lobster `if` truth test in the frame that hits
-the breakpoint. `:frame N` does not change that frame. Use a path, not an expression.
-If the path cannot be read or names a struct, the debugger reports the condition error
+the breakpoint. `:frame N` does not change that frame. A condition in `:break` takes
+only a path, not an expression. For a comparison, put `breakpoint(app.frame == 5)` in
+code. If the path cannot be read or names a struct, the debugger reports the condition error
 once and skips that breakpoint.
 
 After `:reload`, resume and let `hot_reload()` return `true`. Only after the old frames
